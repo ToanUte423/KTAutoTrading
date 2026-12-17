@@ -147,7 +147,7 @@ class TelegramService {
     const sign = isProfit ? '+' : '';
     const sym = trade.symbol || 'BTC/USDT';
 
-    let text = `🔔 *[KTAutoTrading - KẾT QUẢ ĐÓNG LỆNH]*\n\n` +
+    let text = `🔔 *[KTAutoTrading PAPER - KẾT QUẢ ĐÓNG LỆNH]*\n\n` +
       `• Kết quả: *${resultIcon}*\n` +
       `• Lệnh: *${trade.side} ${trade.leverage}x (${sym})*\n` +
       `• Lợi nhuận (ROE): *${sign}${trade.roePercent}%*\n` +
@@ -170,7 +170,7 @@ class TelegramService {
       `• Nguyên nhân: *${cbState.reason}*\n` +
       `• Trạng thái: *TẠM KHÓA MỞ LỆNH MỚI*\n` +
       `• Thời gian mở lại: _${new Date(cbState.resumeAt).toLocaleTimeString('vi-VN')}_\n` +
-      `🛡️ _Hệ thống tự động bảo toàn $100 vốn, tránh thị trường quét râu giông bão._`;
+      `🛡️ _Chế độ tiền giả. Các vị thế đang mở vẫn được giám sát._`;
 
     return await this.sendMessage(text);
   }

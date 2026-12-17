@@ -1,102 +1,42 @@
-# KTAutoTrading - Bot Phân Tích & Tự Động Vào Lệnh BTC
+# KTAutoTrading · Futures Paper v2
 
-Hệ thống bot tự động phân tích thị trường tiền mã hóa (Bitcoin - BTC/USDT), tính toán chỉ báo kỹ thuật, tích hợp AI phân tích đa khung thời gian và tự động mô phỏng/vào lệnh với quản lý rủi ro nâng cao.
+Trình mô phỏng BTC, ETH, SOL và SUI trên dữ liệu công khai Binance USDⓈ-M Futures. **Chỉ dùng tiền giả**. Không có luồng gửi lệnh lên sàn. Không cần khóa Binance.
 
----
+## Chạy trên Raspberry Pi 5
 
-## 🚀 Tính năng nổi bật
+Dùng Raspberry Pi OS 64-bit và Node.js 24. Chạy tại thư mục gốc dự án. Nếu đang chạy phiên bản cũ, dừng tiến trình cũ và sao lưu toàn bộ thư mục `backend/server/data` trước khi thay mã. Chỉ chạy một tiến trình bot cho mỗi cơ sở dữ liệu. Không chép node_modules của máy khác lên Pi.
 
-- **Tự động phân tích & vào lệnh (Auto-Trading Engine):**
-  - Quét nến thời gian thực từ Binance WebSocket / REST API.
-  - Phân tích đa chỉ báo: RSI, MACD, Bollinger Bands, EMA, Khối lượng giao dịch.
-  - Tự động quản lý vốn, đòn bẩy, cài đặt Stop Loss (SL) và Take Profit (TP), Trailing Stop thông minh.
-- **Tích hợp Trí tuệ Nhân tạo (AI-Powered Analysis):**
-  - Kết nối Gemini / OpenAI API để phân tích tâm lý thị trường, tin tức vĩ mô và xác nhận tín hiệu vào lệnh.
-  - Hệ thống Self-Learning: Ghi nhận lịch sử lệnh thắng/thua để tối ưu hóa tham số thích ứng theo từng giai đoạn thị trường.
-- **Backend & Database 24/7:**
-  - Xây dựng trên nền tảng Node.js / Express với WebSocket Server cập nhật dữ liệu độ trễ thấp.
-  - Cơ sở dữ liệu SQLite (`better-sqlite3`) lưu trữ cấu hình, lịch sử giao dịch và thống kê PnL theo ngày/tháng/năm.
-- **Thông báo & Điều khiển từ xa qua Telegram:**
-  - Báo động ngay khi có tín hiệu khớp lệnh, cắt lỗ, chốt lời hoặc chạm Trailing Stop.
-  - Hỗ trợ tra cứu nhanh qua bot: `/status`, `/balance`, `/pnl`, `/ping`.
-- **Giao diện Dashboard trực quan (Frontend):**
-  - Phát triển bằng React 19 + Vite, giao diện hiện đại hỗ trợ dark mode.
-  - Tích hợp biểu đồ kỹ thuật chuyên nghiệp TradingView (`lightweight-charts`).
-  - Quản lý nhật ký tín hiệu, hiệu suất danh mục và tuỳ chỉnh tham số linh hoạt.
-
----
-
-## 📁 Cấu trúc thư mục
-
-```
-KT1/
-├── backend/
-│   └── server/
-│       ├── botEngine.js          # Core engine phân tích & tính toán lệnh
-│       ├── database.js           # Quản lý SQLite database (better-sqlite3)
-│       ├── server.js             # Express API & WebSocket Server
-│       ├── telegramService.js    # Dịch vụ thông báo & lệnh qua Telegram Bot
-│       ├── upgradeBrain.js       # Mô-đun tự học & tối ưu tham số AI
-│       └── data/                 # Thư mục chứa database SQLite runtime
-├── frontend/
-│   ├── src/
-│   │   ├── components/           # Dashboard UI (Chart, Analytics, Simulator, Settings, ...)
-│   │   ├── services/             # Binance API, AI service, Server Sync
-│   │   └── utils/                # Audio alert, chỉ báo kỹ thuật (RSI, MACD, ...)
-│   ├── package.json
-│   └── vite.config.js
-├── scratch/                      # Các công cụ script bổ trợ
-├── package.json                  # Cấu hình dự án & scripts chạy hệ thống
-└── README.md
-```
-
----
-
-## 🛠️ Hướng dẫn cài đặt & Khởi chạy
-
-### 1. Yêu cầu hệ thống
-- **Node.js**: Phiên bản 18+ hoặc 20+
-- **NPM** hoặc **Yarn**
-
-### 2. Cài đặt dependencies
-
-Cài đặt gói cho root và backend:
 ```bash
-npm install
+npm ci
+npm test
+npm run build
+npm run server
 ```
 
-Cài đặt gói cho frontend:
-```bash
-cd frontend
-npm install
-cd ..
-```
+Mở http://localhost:5001 trên Pi hoặc dùng địa chỉ LAN của Pi với cổng 5001. Backend phục vụ trực tiếp frontend/dist. Khi phát triển, chạy thêm `npm run dev` từ thư mục gốc để dùng Vite. Chỉ mở dashboard trong mạng tin cậy. Các API điều khiển hiện chưa có xác thực người dùng tích hợp.
 
-### 3. Cấu hình biến môi trường (Tùy chọn)
+Trong Auto Trade, kiểm tra tuổi giá từng cặp và Funding trước khi đọc kết quả. Khi Pi mất kết nối, trình duyệt không tự mở hay đóng lệnh. Nút dừng mở lệnh mới vẫn cho phép engine quản lý vị thế đang có. Kiểm tra JSON tại `GET /api/paper/health`.
 
-Có thể cấu hình các thông số qua giao diện Cài đặt (Settings) trên Dashboard hoặc qua biến môi trường:
-- `PORT`: Cổng chạy Backend (mặc định: `5001`)
-- `TELEGRAM_BOT_TOKEN`: Token của Telegram Bot
-- `TELEGRAM_CHAT_ID`: Chat ID nhận thông báo
+## Tham số thử nghiệm
 
-### 4. Khởi chạy dự án
+| Biến môi trường | Mặc định | Tác dụng |
+|---|---|---|
+| PAPER_FEE_BPS | 5 | Phí mô phỏng mỗi chiều, 1 bps bằng 0,01% |
+| PAPER_SLIP_BPS | 2 | Trượt giá bất lợi mỗi chiều |
+| PAPER_FREEZE_LEARNING | 0 | Đặt 1 để ngừng cập nhật tham số từ các lệnh mới |
+| KT_DATA_DIR | backend/server/data | Đường dẫn lưu SQLite. Dùng thư mục trống riêng cho thử nghiệm mới |
+| PORT | 5001 | Cổng backend |
 
-**Chạy Backend Server:**
-```bash
-node backend/server/server.js
-```
-*(Hoặc dùng PM2 để chạy nền 24/7: `pm2 start backend/server/server.js --name kt1-bot`)*
+Các ngưỡng ban đầu dùng để kiểm thử. Quy mô lệnh dựa trên ngân sách dự kiến 1% số dư khả dụng tới SL, có ước tính phí và trượt giá. Biến động nhảy giá và Funding có thể làm lỗ vượt dự kiến. Mặc định tạm khóa mở lệnh 2 giờ sau 3 lệnh thua liên tiếp, 12 giờ sau 5 lệnh, hoặc tới ngày UTC mới nếu lỗ ròng đã chốt trong ngày đạt 3% vốn ban đầu. Nếu hai điều kiện cùng xảy ra, áp dụng cả hai. Ngừng nhận lệnh mới khi giá trễ trên 15 giây hoặc dữ liệu Funding thiếu, cũ hay đã qua kỳ cập nhật.
 
-**Chạy Frontend Dashboard (Dev Mode):**
-```bash
-cd frontend
-npm run dev
-```
+## Đọc kết quả
 
-Truy cập Dashboard tại: `http://localhost:5173` (hoặc cổng hiển thị trên terminal).
+- Tín hiệu backend dùng nến đã đóng. Khớp SL/TP theo thứ tự aggTrade quan sát được sau khi mở. Mark Price và Funding kỳ gần nhất trước mốc chỉ dùng để **ước tính** chi phí Funding. Giá thanh lý là xấp xỉ theo đòn bẩy và giá giao dịch. Lỗ tối đa trong sổ mô phỏng được giới hạn ở ký quỹ của lệnh.
+- Vị thế cũ được giữ nguyên giá vào. Chênh lệch giữa Spot cũ và Futures mới có thể ảnh hưởng kết quả chuyển tiếp. Nên chọn KT_DATA_DIR mới để đánh giá độc lập. Lịch sử cũ không được tính lại.
+- PnL đang mở hiển thị trước phí. PnL đã chốt v2 gồm chi phí, được làm tròn tới cent. Phần tổng kết v2 dùng tối đa 300 lệnh gần nhất trong lịch sử tải về.
+- Bảng đánh giá ngưỡng AI lấy tín hiệu đầu tiên mỗi cặp trên từng nến 1H đã qua các bộ lọc trước ngưỡng điểm. So sánh mức thay đổi theo hướng dự báo sau một giờ. Bỏ mẫu nếu không có giá trong phút kế tiếp. Bảng này độc lập với tài khoản và vẫn giữ mẫu khi đặt lại số dư. Kết quả chưa phải bằng chứng về lợi nhuận hay tác động nhân quả của AI.
+- Khi mất mạng, bot chưa tái dựng các tick bị lỡ hoặc toàn bộ các kỳ Funding đã qua. Không coi giao dịch qua khoảng mất kết nối là dữ liệu kiểm chứng chính xác.
 
----
+## Vận hành
 
-## ⚠️ Lưu ý miễn trừ trách nhiệm
-
-Dự án này phục vụ mục đích nghiên cứu, học tập và thử nghiệm chiến lược giao dịch tự động. Giao dịch tiền mã hóa tiềm ẩn rủi ro tài chính cao, người sử dụng cần cân nhắc và tự chịu trách nhiệm với quyết định đầu tư thực tế của mình.
+Kiểm tra `npm test` bằng SQLite tạm, không cần Internet. Dùng `npm run bot:start` thay cho `npm run server` nếu muốn PM2. Không chạy đồng thời hai lệnh. Đặt TELEGRAM_BOT_TOKEN và TELEGRAM_CHAT_ID ở môi trường riêng nếu cần thông báo. Không đưa dữ liệu runtime vào Git.

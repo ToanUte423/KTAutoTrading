@@ -2,6 +2,7 @@
  * KTAutoTrading Autonomous 24/7 Server-Side Trading Engine for Raspberry Pi 5
  * Runs continuously in the background, independent of any browser session.
  */
+import { SignalAudit } from './signalAudit.mjs'
 import WebSocket from 'ws';
 import { generateTechnicalSnapshot, calculateEMA } from '../../frontend/src/utils/indicators.js';
 import { generateBuiltinSignal } from '../../frontend/src/services/aiService.js';
@@ -9,11 +10,14 @@ import { learningEngine } from '../../frontend/src/services/learningEngine.js';
 import { serverDb as db, sqliteDb } from './database.js';
 import { telegramService } from './telegramService.js';
 
-const BINANCE_REST_URL = 'https://api.binance.com/api/v3';
+const BINANCE_REST_URL = 'https://fapi.binance.com/fapi/v1';
 export const SUPPORTED_SYMBOLS = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'SUIUSDT'];
-const BINANCE_COMBINED_WS_URL = 'wss://stream.binance.com:9443/stream?streams=btcusdt@kline_1h/ethusdt@kline_1h/solusdt@kline_1h/suiusdt@kline_1h';
+import {openPaper, tick, fund, settlePaper, entryBlock} from './paperExecution.mjs'
+const streams = SUPPORTED_SYMBOLS.flatMap(sym => ['kline_1h','aggTrade'].map(t => sym.toLowerCase()+'@'+t))
+const BINANCE_COMBINED_WS_URL = 'wss://fstream.binance.com/market/stream?streams='+streams.join('/')
+const costs = {feeBps: Number(process.env.PAPER_FEE_BPS ?? 5), slipBps: Number(process.env.PAPER_SLIP_BPS ?? 2)}
 
-export class BotEngine {
+class BotEngine {
   constructor() {
     this.marketData = {};
     for (const sym of SUPPORTED_SYMBOLS) {
@@ -46,6 +50,11 @@ export class BotEngine {
     this.latestLiveCandle = null;
     this.newsContext = null;
     this.lastTradeTime = 0;
+    this.audit = new SignalAudit(sqliteDb);
+    this.quotes = {};
+    this.metrics = {};
+    this.lastMessage = 0;
+    this.lastTicks = {}
     this.ws = null;
     this.isReconnecting = false;
     this.listeners = new Set();
@@ -171,6 +180,9 @@ export class BotEngine {
 
     // 3. Connect Binance WebSocket
     this.connectWebSocket();
+    setInterval(() => {
+      if (this.ws && Date.now()-this.lastMessage > 30000) this.ws.terminate()
+    }, 10000);
 
     // 4. Periodic Market Scan & Autonomous Decision Loop (every 15s)
     setInterval(() => this.evaluateAutonomousTradeCycle(), 15000);
@@ -185,17 +197,17 @@ export class BotEngine {
   async fetchHigherTimeframeKlines() {
     const endpoints = [
       `${BINANCE_REST_URL}/klines?symbol=BTCUSDT&interval=4h&limit=100`,
-      `https://data-api.binance.vision/api/v3/klines?symbol=BTCUSDT&interval=4h&limit=100`
     ];
 
     for (const url of endpoints) {
       try {
-        const res = await fetch(url);
+        const res = await fetch(url, {signal: AbortSignal.timeout(8000)});
         if (res.ok) {
           const raw = await res.json();
           if (Array.isArray(raw) && raw.length >= 50) {
-            this.candles4h = raw.map(item => ({
+            this.candles4h = raw.filter(item => item[6] < Date.now()).map(item => ({
               time: Math.floor(item[0] / 1000),
+                isClosed: item[6] < Date.now(),
               open: parseFloat(item[1]),
               high: parseFloat(item[2]),
               low: parseFloat(item[3]),
@@ -349,11 +361,15 @@ export class BotEngine {
 
   // ── Futures Metrics (Funding Rate & Squeeze Protection) ────────────────────
   async fetchFuturesMetrics() {
+    await Promise.all(SUPPORTED_SYMBOLS.map(sym => this.fetchSymbolMetrics(sym)))
+  }
+
+  async fetchSymbolMetrics(sym) {
     try {
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 8000);
 
-      const res = await fetch('https://fapi.binance.com/fapi/v1/premiumIndex?symbol=BTCUSDT', {
+      const res = await fetch(`https://fapi.binance.com/fapi/v1/premiumIndex?symbol=${sym}`, {
         signal: controller.signal
       });
       clearTimeout(timeoutId);
@@ -374,7 +390,9 @@ export class BotEngine {
         else if (fundingRate > 0) headline = 'Phe Long đang trả phí Funding';
         else if (fundingRate < 0) headline = 'Phe Short đang trả phí Funding';
 
-        this.futuresMetrics = {
+        if (!Number.isFinite(fundingRate) || !Number.isFinite(nextFundingTime) || !(+data.markPrice > 0)) return
+        this.metrics[sym] = {
+          mark: +data.markPrice,
           fundingRate,
           fundingRatePercent,
           nextFundingTime,
@@ -385,6 +403,8 @@ export class BotEngine {
           updatedAt: Date.now()
         };
 
+        if (sym !== 'BTCUSDT') return
+        this.futuresMetrics = this.metrics[sym]
         console.log(`⚡ [FUTURES METRICS] Funding: ${fundingRatePercent} | Next in ${hoursToFunding}h | ${headline}`);
         this.broadcast('FUTURES_METRICS_SYNC', this.futuresMetrics);
       }
@@ -395,21 +415,34 @@ export class BotEngine {
 
   // ── Circuit Breaker (Cầu chì tự ngắt bảo vệ vốn) ──────────────────────────
   checkCircuitBreakerConditions() {
-    // Disabled to streamline interface and allow continuous self-learning trade execution
-    this.circuitBreaker = {
-      isTripped: false,
-      reason: null,
-      tripType: null,
-      trippedAt: null,
-      resumeAt: null,
-      consecutiveLosses: 0,
-      dailyLossUsdt: 0
-    };
+    const risk = db.riskSnapshot()
+    const lossLimit = db.getSimulatorState(false).initialBalance * 0.03
+    const reason = risk.dayPnl <= -lossLimit ? 'DAILY_LOSS' : Date.now() < risk.resumeAt ? 'COOLDOWN' : null
+    this.lastTradeTime = Math.max(this.lastTradeTime, risk.lastClose)
+    const previous = this.circuitBreaker.reason
+    const midnight = (Math.floor(Date.now()/86400000)+1)*86400000
+    const resumeAt = reason === 'DAILY_LOSS' ? Math.max(midnight,risk.resumeAt) : risk.resumeAt
+    this.circuitBreaker = {...risk, resumeAt, lossLimit, reason, isTripped: !!reason,
+      consecutiveLosses:risk.losses, dailyLossUsdt:Math.max(0,-risk.dayPnl)}
+    if (reason && previous !== reason) telegramService.notifyCircuitBreaker(this.circuitBreaker)
   }
 
-  // ── Dynamic Position Sizing (Quản lý Ký quỹ Động) ──────────────────────────
-  calculateDynamicMargin(signal) {
-    const sim = db.getSimulatorState();
+  blockReason(sym, now = Date.now()) {
+    const m = this.metrics[sym]
+    return entryBlock({...this.circuitBreaker, now, lastTick:this.quotes[sym]?.time,
+      maxAge:15000, synced:!!m && now-m.updatedAt < 360000 && m.nextFundingTime > now})
+  }
+
+  health() {
+    this.checkCircuitBreakerConditions()
+    return {mode:'PAPER', audit:this.audit.summary(), costs, risk:this.circuitBreaker,
+      feeds:SUPPORTED_SYMBOLS.map(symbol => ({symbol, blocked:this.blockReason(symbol),
+        ageMs:this.quotes[symbol] ? Date.now()-this.quotes[symbol].time : null,
+        funding:this.metrics[symbol]?.fundingRate}))}
+  }
+
+  calculateDynamicMargin(signal, sym) {
+    const sim = db.getSimulatorState(false);
     const baseMargin = sim.marginPerTrade || 10;
     
     let dynamicMargin = baseMargin;
@@ -423,7 +456,7 @@ export class BotEngine {
       // High probability: Scale margin to 12 - 14 USDT (capped at 15 USDT max)
       dynamicMargin = Math.min(15, baseMargin * 1.3);
       console.log(`🚀 [DYNAMIC SIZING] High Confluence Setup (${signal.confidence}%, HTF+BTC.D aligned). Scaled margin to $${dynamicMargin.toFixed(1)} USDT.`);
-    } else if (signal.confidence < 70 || (this.futuresMetrics && Math.abs(this.futuresMetrics.fundingRate) >= 0.0002)) {
+    } else if (signal.confidence < 70 || (this.metrics[sym] && Math.abs(this.metrics[sym].fundingRate) >= 0.0002)) {
       // Volatile / Cautious setup: Scale down to 5 - 7 USDT
       dynamicMargin = Math.max(5, baseMargin * 0.6);
       console.log(`🛡️ [DYNAMIC SIZING] Volatile market / High funding detected. Reduced margin to $${dynamicMargin.toFixed(1)} USDT.`);
@@ -436,17 +469,17 @@ export class BotEngine {
     for (const sym of SUPPORTED_SYMBOLS) {
       const endpoints = [
         `${BINANCE_REST_URL}/klines?symbol=${sym}&interval=1h&limit=250`,
-        `https://data-api.binance.vision/api/v3/klines?symbol=${sym}&interval=1h&limit=250`
       ];
 
       for (const url of endpoints) {
         try {
-          const res = await fetch(url);
+          const res = await fetch(url, {signal: AbortSignal.timeout(8000)});
           if (res.ok) {
             const raw = await res.json();
             if (Array.isArray(raw) && raw.length > 0) {
               const candles = raw.map(item => ({
                 time: Math.floor(item[0] / 1000),
+                isClosed: item[6] < Date.now(),
                 open: parseFloat(item[1]),
                 high: parseFloat(item[2]),
                 low: parseFloat(item[3]),
@@ -466,7 +499,7 @@ export class BotEngine {
 
               this.marketData[sym] = {
                 candles,
-                currentPrice: lastCandle.close,
+                currentPrice: this.quotes[sym]?.price ?? lastCandle.close,
                 latestLiveCandle: lastCandle,
                 snapshot: snap,
                 currentSignal: sig
@@ -476,7 +509,7 @@ export class BotEngine {
                 this.broadcast('KLINE_SYNC', {
                   symbol: sym,
                   candles,
-                  currentPrice: lastCandle.close,
+                  currentPrice: this.quotes[sym]?.price ?? lastCandle.close,
                   snapshot: snap,
                   signal: sig
                 });
@@ -610,7 +643,8 @@ export class BotEngine {
     }
 
     try {
-      this.ws = new WebSocket(BINANCE_COMBINED_WS_URL);
+      this.lastMessage = Date.now()
+      this.ws = new WebSocket(BINANCE_COMBINED_WS_URL, {handshakeTimeout:10000});
 
       this.ws.on('open', () => {
         console.log('🟢 [BINANCE WS] Connected to combined multi-coin stream (BTC, ETH, SOL, SUI 1h).');
@@ -620,7 +654,12 @@ export class BotEngine {
       this.ws.on('message', (data) => {
         try {
           const msg = JSON.parse(data.toString());
+          this.lastMessage = Date.now()
           const klineMsg = msg.data || msg;
+          if (klineMsg.e === 'aggTrade') {
+            this.handlePriceTick(klineMsg.s, +klineMsg.p, klineMsg.T, klineMsg.a)
+            return
+          }
           if (klineMsg.e === 'kline' && klineMsg.k) {
             const sym = klineMsg.s;
             const k = klineMsg.k;
@@ -637,11 +676,6 @@ export class BotEngine {
             const coinData = this.marketData[sym];
             if (coinData) {
               coinData.latestLiveCandle = liveCandle;
-              coinData.currentPrice = liveCandle.close;
-
-              // Handle position tick checks on every incoming tick for this coin
-              this.handlePriceTick(sym, liveCandle.close, liveCandle.high, liveCandle.low);
-
               // Update candle buffer
               if (coinData.candles.length > 0) {
                 const last = coinData.candles[coinData.candles.length - 1];
@@ -682,6 +716,7 @@ export class BotEngine {
       });
 
       this.ws.on('close', () => {
+        this.quotes = {}
         console.warn('⚠️ [BINANCE WS] Connection closed. Reconnecting in 5s...');
         if (!this.isReconnecting) {
           this.isReconnecting = true;
@@ -693,164 +728,82 @@ export class BotEngine {
     }
   }
 
-  // Tick Evaluation: Updates open positions & checks TP/SL/LIQ with Trailing Stop & Break-Even
-  handlePriceTick(symbol, price, candleHigh = null, candleLow = null) {
-    const sim = db.getSimulatorState();
-    if (!sim.positions || sim.positions.length === 0) return;
-
-    const cleanSym = (symbol || 'BTCUSDT').replace('/', '').toUpperCase();
-    const decimals = cleanSym === 'SUIUSDT' ? 4 : (price < 10 ? 4 : 2);
-    const roundP = (p) => parseFloat(Number(p).toFixed(decimals));
-
-    let hasChanges = false;
-    const closedTrades = [];
-
-    const effectiveHigh = candleHigh !== null ? Math.max(candleHigh, price) : price;
-    const effectiveLow = candleLow !== null ? Math.min(candleLow, price) : price;
-
-    for (let i = sim.positions.length - 1; i >= 0; i--) {
-      const pos = sim.positions[i];
-      const posSym = (pos.symbol || 'BTC/USDT').replace('/', '').toUpperCase();
-      if (posSym !== cleanSym) continue; // ONLY EVALUATE SAME COIN!
-
-      pos.currentPrice = price;
-      const isLong = pos.side === 'LONG';
-
-      const priceDiffRatio = isLong
-        ? (price - pos.entryPrice) / pos.entryPrice
-        : (pos.entryPrice - price) / pos.entryPrice;
-
-      const roePercent = parseFloat((priceDiffRatio * pos.leverage * 100).toFixed(2));
-      const pnlUsdt = parseFloat((pos.margin * (roePercent / 100)).toFixed(2));
-      pos.roePercent = roePercent;
-      pos.unrealizedPnl = pnlUsdt;
-
-      // ── Trailing Stop-Loss & Break-Even System ──
-      // 1. Break-Even Trigger: When ROE >= +15%, move SL to entry (+0.05% fee cover)
-      if (roePercent >= this.riskParams.breakEvenRoeTrigger && !pos.isBreakEvenSet) {
-        const breakEvenPrice = isLong
-          ? roundP(pos.entryPrice * 1.0005)
-          : roundP(pos.entryPrice * 0.9995);
-
-        const shouldUpdate = isLong ? breakEvenPrice > pos.stopLoss : breakEvenPrice < pos.stopLoss;
-        if (shouldUpdate) {
-          pos.stopLoss = breakEvenPrice;
-          pos.isBreakEvenSet = true;
-          hasChanges = true;
-          console.log(`🛡️ [BREAK-EVEN ACTIVE] ${pos.symbol} ${pos.side} hit +${roePercent}% ROE. SL moved to Break-even: $${pos.stopLoss}`);
-          this.broadcast('TRAILING_SL_UPDATE', { positionId: pos.id, stopLoss: pos.stopLoss, stage: 'BREAK_EVEN', roePercent });
-          telegramService.notifyTrailingBreakeven(pos, roePercent);
-        }
-      }
-
-      // 2. Dynamic Trailing: When price pushes into profit (ROE >= +25%)
-      if (roePercent >= this.riskParams.trailingStartRoeTrigger) {
-        if (isLong) {
-          pos.peakPrice = Math.max(pos.peakPrice || pos.entryPrice, effectiveHigh);
-          const profitDist = pos.peakPrice - pos.entryPrice;
-          const trailingTarget = roundP(pos.entryPrice + profitDist * this.riskParams.trailingLockRatio);
-          if (trailingTarget > pos.stopLoss) {
-            pos.stopLoss = trailingTarget;
-            pos.trailingActive = true;
-            hasChanges = true;
-            const lockedRoe = ((profitDist * this.riskParams.trailingLockRatio) / pos.entryPrice * pos.leverage * 100).toFixed(1);
-            console.log(`🚀 [TRAILING SL ADVANCED] ${pos.symbol} ${pos.side} Peak: $${pos.peakPrice} -> New Trailing SL: $${pos.stopLoss} (Khóa +${lockedRoe}% ROE)`);
-            this.broadcast('TRAILING_SL_UPDATE', { positionId: pos.id, stopLoss: pos.stopLoss, stage: 'TRAILING', peakPrice: pos.peakPrice });
-            telegramService.notifyTrailingLock(pos, parseFloat(lockedRoe), pos.stopLoss);
-          }
-        } else {
-          pos.peakPrice = Math.min(pos.peakPrice || pos.entryPrice, effectiveLow);
-          const profitDist = pos.entryPrice - pos.peakPrice;
-          const trailingTarget = roundP(pos.entryPrice - profitDist * this.riskParams.trailingLockRatio);
-          if (trailingTarget < pos.stopLoss) {
-            pos.stopLoss = trailingTarget;
-            pos.trailingActive = true;
-            hasChanges = true;
-            const lockedRoe = ((profitDist * this.riskParams.trailingLockRatio) / pos.entryPrice * pos.leverage * 100).toFixed(1);
-            console.log(`🚀 [TRAILING SL ADVANCED] ${pos.symbol} ${pos.side} Low: $${pos.peakPrice} -> New Trailing SL: $${pos.stopLoss} (Khóa +${lockedRoe}% ROE)`);
-            this.broadcast('TRAILING_SL_UPDATE', { positionId: pos.id, stopLoss: pos.stopLoss, stage: 'TRAILING', peakPrice: pos.peakPrice });
-            telegramService.notifyTrailingLock(pos, parseFloat(lockedRoe), pos.stopLoss);
-          }
-        }
-      }
-
-      // Check TP Hit (includes high/low wicks)
-      const isTpHit = isLong ? effectiveHigh >= pos.takeProfit : effectiveLow <= pos.takeProfit;
-      // Check SL Hit (includes high/low wicks)
-      const isSlHit = isLong ? effectiveLow <= pos.stopLoss : effectiveHigh >= pos.stopLoss;
-      // Check Liquidation Hit
-      const isLiqHit = isLong ? effectiveLow <= pos.liqPrice : effectiveHigh >= pos.liqPrice;
-
-      if (isTpHit || isSlHit || isLiqHit) {
-        let reason = isTpHit
-          ? '🎯 Chốt lời (TP Hit)'
-          : isSlHit
-            ? (pos.trailingActive
-                ? `🚀 Chốt lời Trailing Stop (+${pos.roePercent}%)`
-                : pos.isBreakEvenSet
-                  ? '🛡️ Đóng Hòa Vốn (Break-even)'
-                  : '🛑 Cắt lỗ (SL Hit)')
-            : '💥 Thanh lý (Liq Hit)';
-
-        sim.positions.splice(i, 1);
-
-        const exitPrice = isSlHit ? pos.stopLoss : (isTpHit ? pos.takeProfit : (isLiqHit ? pos.liqPrice : price));
-        const finalDiffRatio = isLong
-          ? (exitPrice - pos.entryPrice) / pos.entryPrice
-          : (pos.entryPrice - exitPrice) / pos.entryPrice;
-        const finalRoe = parseFloat((finalDiffRatio * pos.leverage * 100).toFixed(2));
-        const finalPnl = parseFloat((pos.margin * (finalRoe / 100)).toFixed(2));
-
-        const returnedAmount = Math.max(0, pos.margin + finalPnl);
-        sim.balance = parseFloat((sim.balance + returnedAmount).toFixed(2));
-
-        const closedTrade = {
-          id: pos.id,
-          symbol: pos.symbol,
-          side: pos.side,
-          leverage: pos.leverage,
-          margin: pos.margin,
-          entryPrice: pos.entryPrice,
-          exitPrice: exitPrice,
-          openedAt: pos.openedAt,
-          candleTime: pos.candleTime,
-          openedTimestamp: pos.openedTimestamp,
-          closedAt: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
-          closedCandleTime: Math.floor(Date.now() / 1000),
-          closedTimestamp: Date.now(),
-          pnlUsdt: finalPnl,
-          roePercent: finalRoe,
-          reason
-        };
-
-        closedTrades.push(closedTrade);
-        hasChanges = true;
+  handlePriceTick(sym, price, time, tradeId) {
+    const prev = this.lastTicks[sym]
+    if (!SUPPORTED_SYMBOLS.includes(sym) || !Number.isFinite(price) || price <= 0 ||
+        !Number.isSafeInteger(time) || !Number.isSafeInteger(tradeId) ||
+        (prev && (time < prev.time || tradeId <= prev.tradeId))) return
+    this.lastTicks[sym] = this.quotes[sym] = {price,time,tradeId}
+    this.audit.observe(sym,price,time)
+    this.marketData[sym].currentPrice = price
+    if (!db.hasPosition(sym)) return
+    const sim = db.getSimulatorState(false)
+    const pos = sim.positions.find(p => p.symbol.replace('/','') === sym)
+    if (!pos || time < pos.openedTimestamp) return
+    // Existing Spot-era positions keep their original entry basis.
+    const old = pos.paper || {...costs, ...pos, symbol:sym, sign:pos.side==='LONG'?1:-1,
+      qty:pos.margin*pos.leverage/pos.entryPrice, lastTime:pos.openedTimestamp, lastId:-1,
+      peakPrice:pos.peakPrice || pos.entryPrice, lastFundingTime:pos.openedTimestamp, funding:0}
+    if (tradeId <= old.lastId || time < old.lastTime) return
+    let state = old
+    const m = this.metrics[sym]
+    // Estimated funding from last pre-settlement snapshot. Never charge twice.
+    if (old.schedule && time >= old.schedule.time) state = fund(old,old.schedule)
+    if (m && m.nextFundingTime > time && (m.nextFundingTime !== state.schedule?.time || m.updatedAt !== state.schedule?.asOf))
+      state = {...state, schedule:{symbol:sym, time:m.nextFundingTime, asOf:m.updatedAt, mark:m.mark, rate:m.fundingRate}}
+    const r = this.riskParams
+    const next = tick(state,{symbol:sym,price,time,tradeId},r.trailingStopEnabled ?
+      {triggerRoe:r.trailingStartRoeTrigger,lockRatio:r.trailingLockRatio} : null)
+    if (pos.liqPrice > 0 && (price-pos.liqPrice)*old.sign <= 0) {
+      return this.finish(sim,pos,settlePaper({...state,lastTime:time},price,'Thanh lý ước tính'))
+    }
+    if (next.closed) {
+      if (next.reason === 'SL' && next.pnlUsdt > 0) next.reason = 'Trailing Stop'
+      return this.finish(sim,pos,next)
+    }
+    const roe = next.sign*(price-next.entryPrice)/next.entryPrice*next.leverage*100
+    if (roe >= r.breakEvenRoeTrigger && !pos.isBreakEvenSet) {
+      const f = next.feeBps/10000, d = next.sign
+      const target = (next.entryPrice*(1+d*f)+d*next.funding/next.qty)/((1-d*f)*(1-d*next.slipBps/10000))
+      if ((price-target)*d > 0 && (target-next.stopLoss)*d>0) {
+        next.stopLoss = target
+        pos.isBreakEvenSet = true
       }
     }
-
-    if (hasChanges) {
-      db.saveSimulatorState(sim);
-      for (const trade of closedTrades) {
-        this.handleTradeClose(trade);
+    const moved = next.stopLoss !== pos.stopLoss
+    if (!pos.paper || moved || state !== old || time-old.lastTime >= 10000) {
+      pos.paper = next
+      pos.currentPrice = price
+      pos.peakPrice = next.peakPrice
+      pos.stopLoss = next.stopLoss
+      pos.roePercent = roe
+      pos.unrealizedPnl = pos.margin*roe/100
+      db.saveSimulatorState(sim)
+      if (moved) {
+        const trailing = roe >= r.trailingStartRoeTrigger
+        this.broadcast('TRAILING_SL_UPDATE',{positionId:pos.id,stopLoss:pos.stopLoss,stage:trailing?'TRAILING':'BREAK_EVEN',roePercent:roe})
+        if (trailing) telegramService.notifyTrailingLock(pos,next.sign*(pos.stopLoss-pos.entryPrice)/pos.entryPrice*pos.leverage*100,pos.stopLoss)
+        else telegramService.notifyTrailingBreakeven(pos,roe)
       }
     }
   }
 
-  // Autonomous Decision Loop: Scans market every 15s across all supported coins
   evaluateAutonomousTradeCycle() {
-    const sim = db.getSimulatorState();
-    if (!sim.isAutoTradeActive) return;
+    const sim = db.getSimulatorState(false);
+    this.checkCircuitBreakerConditions()
 
     for (const sym of SUPPORTED_SYMBOLS) {
       const coinData = this.marketData[sym];
       if (!coinData || !coinData.candles || coinData.candles.length === 0) continue;
 
-      coinData.snapshot = generateTechnicalSnapshot(coinData.candles, '1h', sym);
+      const closed = coinData.candles.filter(c => (c.time+3600)*1000 <= Date.now() && c.isClosed !== false)
+      if (!closed.length || closed.at(-1).time !== (Math.floor(Date.now()/3600000)-1)*3600) continue
+      coinData.snapshot = generateTechnicalSnapshot(closed, '1h', sym);
       if (!coinData.snapshot) continue;
 
       const signal = generateBuiltinSignal(
         coinData.snapshot,
-        coinData.candles,
+        closed,
         this.newsContext,
         learningEngine.state.adaptiveParams,
         this.btcDominance,
@@ -919,10 +872,7 @@ export class BotEngine {
       // Limit to max 3 concurrent positions total across all coins
       if (sim.positions.length >= 3) continue;
 
-      // ── Filter 0: Safety Check ──
-      if (this.circuitBreaker.isTripped) {
-        this.circuitBreaker.isTripped = false;
-      }
+      if (!sim.isAutoTradeActive || this.blockReason(sym)) continue
 
       const now = Date.now();
       // Cooldown of 60 seconds between any entry across system
@@ -958,17 +908,18 @@ export class BotEngine {
       }
 
       // ── Filter 3: Futures Funding Rate & Squeeze Protection ──
-      if (this.futuresMetrics) {
-        if (signal.action === 'BUY' && this.futuresMetrics.isLongCrowded) {
+      if (this.metrics[sym]) {
+        if (signal.action === 'BUY' && this.metrics[sym].isLongCrowded) {
           continue;
         }
-        if (signal.action === 'SELL' && this.futuresMetrics.isShortCrowded) {
+        if (signal.action === 'SELL' && this.metrics[sym].isShortCrowded) {
           continue;
         }
       }
 
       const coinProfile = learningEngine.state.coinProfiles?.[sym];
       const minConf = coinProfile?.minConfidence || learningEngine.state.adaptiveParams?.minConfidence || 65;
+      this.audit.sample(sym,closed.at(-1).time,this.quotes[sym],signal,minConf)
       const isActionable = (signal.action === 'BUY' || signal.action === 'SELL') && signal.confidence >= minConf;
 
       if (isActionable) {
@@ -978,13 +929,16 @@ export class BotEngine {
   }
 
   executeAutonomousEntry(sym, signal) {
-    const sim = db.getSimulatorState();
+    const sim = db.getSimulatorState(false);
     // Do not open duplicate position for the same coin
     if (sim.positions.some(p => p.symbol && p.symbol.replace('/', '').toUpperCase() === sym)) return;
     if (sim.positions.length >= 3) return;
 
     const coinData = this.marketData[sym];
-    const curP = coinData?.currentPrice || (coinData?.candles?.length ? coinData.candles[coinData.candles.length - 1].close : 0);
+    this.checkCircuitBreakerConditions()
+    if (!sim.isAutoTradeActive || this.blockReason(sym) || !['BUY','SELL'].includes(signal.action)) return
+    const quote = this.quotes[sym]
+    const curP = quote.price
     if (!curP) return;
 
     const decimals = sym === 'SUIUSDT' ? 4 : (curP < 10 ? 4 : 2);
@@ -997,9 +951,13 @@ export class BotEngine {
     // Calculate dynamic risk leverage
     const slDistRatio = Math.abs(curP - signal.stopLoss) / curP;
     const maxCap = learningEngine.state.adaptiveParams.maxLeverageCap || (sym === 'SUIUSDT' ? 10 : 15);
-    const safeLev = slDistRatio > 0 ? Math.max(5, Math.min(maxCap, Math.floor(0.20 / slDistRatio))) : 10;
+    const safeLev = slDistRatio > 0 ? Math.max(1, Math.min(sim.leverage, maxCap, Math.floor(0.20 / slDistRatio))) : 1;
 
-    const margin = this.calculateDynamicMargin(signal);
+    const budget = sim.balance * 0.01
+    const costRatio = 2*(costs.feeBps+costs.slipBps)/10000
+    const margin = Math.floor(100*Math.min(this.calculateDynamicMargin(signal, sym),
+      budget/(safeLev*(slDistRatio+costRatio))))/100
+    if (!(margin > 0)) return
     if (sim.balance < margin) {
       console.warn(`⚠️ [AUTO TRADE] Insufficient balance to open trade for ${sym}.`);
       return;
@@ -1007,7 +965,7 @@ export class BotEngine {
 
     sim.balance = parseFloat((sim.balance - margin).toFixed(2));
     const notionalValue = margin * safeLev;
-    const coinAmount = parseFloat((notionalValue / curP).toFixed(4));
+    const coinAmount = notionalValue / curP;
     const liqDistance = (curP / safeLev) * 0.92;
     const liqPrice = isLong ? Math.max(0, curP - liqDistance) : curP + liqDistance;
 
@@ -1034,86 +992,60 @@ export class BotEngine {
       roePercent: 0
     };
 
+    try {
+      newPosition.paper = openPaper({...newPosition, ...quote, ...costs, symbol:sym, time:newPosition.openedTimestamp})
+    } catch (error) {
+      console.warn('Paper entry rejected',sym,error.message)
+      return
+    }
+    const m = this.metrics[sym]
+    newPosition.paper.schedule = {symbol:sym,time:m.nextFundingTime,mark:m.mark,rate:m.fundingRate}
+    newPosition.entryPrice = newPosition.paper.entryPrice
+    newPosition.btcAmount = newPosition.coinAmount = newPosition.paper.qty
     sim.positions.push(newPosition);
     this.lastTradeTime = Date.now();
     db.saveSimulatorState(sim);
 
     console.log(`⚡ [AUTO TRADE OPENED] ${pairName} ${newPosition.side} ${newPosition.leverage}x at $${curP} | Margin: $${margin} USDT | SL: $${signal.stopLoss} | TP: $${signal.takeProfit1}`);
 
-    this.broadcast('TRADE_OPENED', newPosition);
+    this.broadcast('TRADE_OPENED', {...newPosition,balanceAfter:sim.balance});
     telegramService.notifyTradeOpened(newPosition, signal.signalType);
   }
 
-  closePositionManually(positionId, reason = 'Đóng tay', overrideExitPrice = null) {
-    const sim = db.getSimulatorState();
-    const idx = sim.positions.findIndex(p => p.id === positionId);
-    if (idx === -1) return null;
+  closePositionManually(positionId, reason = 'Đóng tay') {
+    const sim = db.getSimulatorState(false)
+    const pos = sim.positions.find(p => p.id===positionId)
+    if (!pos) return null
+    const sym = pos.symbol.replace('/','')
+    const q = this.quotes[sym]
+    if (!q || Date.now()-q.time>15000 || q.time < pos.openedTimestamp || !pos.paper) return null
+    return this.finish(sim,pos,settlePaper({...pos.paper,lastTime:q.time},q.price,reason))
+  }
 
-    const pos = sim.positions[idx];
-    const isLong = pos.side === 'LONG';
-    const posSym = (pos.symbol || 'BTCUSDT').replace('/', '').toUpperCase();
-
-    // 1. Get live price specifically for this coin, NEVER default to BTC's currentPrice!
-    const coinData = this.marketData?.[posSym];
-    let price = overrideExitPrice || coinData?.currentPrice || pos.currentPrice || pos.entryPrice;
-
-    // 2. Strict Cross-Coin & Outlier Protection Guard:
-    // If the price deviates more than 300% from entry, it is guaranteed to be a cross-coin pollution bug!
-    if (pos.entryPrice > 0 && Math.abs(price - pos.entryPrice) / pos.entryPrice > 3.0) {
-      console.warn(`⚠️ [SAFETY GUARD] Rejecting anomalous exit price $${price} for ${pos.symbol} (entry $${pos.entryPrice}). Falling back to pos.currentPrice ($${pos.currentPrice}).`);
-      price = pos.currentPrice || pos.entryPrice;
-    }
-
-    const decimals = posSym === 'SUIUSDT' ? 4 : (price < 10 ? 4 : 2);
-    const roundP = (p) => parseFloat(Number(p).toFixed(decimals));
-    price = roundP(price);
-
-    const priceDiffRatio = isLong
-      ? (price - pos.entryPrice) / pos.entryPrice
-      : (pos.entryPrice - price) / pos.entryPrice;
-
-    const roePercent = parseFloat((priceDiffRatio * pos.leverage * 100).toFixed(2));
-    const pnlUsdt = parseFloat((pos.margin * (roePercent / 100)).toFixed(2));
-
-    sim.positions.splice(idx, 1);
-    const returnedAmount = Math.max(0, pos.margin + pnlUsdt);
-    sim.balance = parseFloat((sim.balance + returnedAmount).toFixed(2));
-
-    const closedTrade = {
-      id: pos.id,
-      symbol: pos.symbol,
-      side: pos.side,
-      leverage: pos.leverage,
-      margin: pos.margin,
-      entryPrice: pos.entryPrice,
-      exitPrice: price,
-      openedAt: pos.openedAt,
-      candleTime: pos.candleTime,
-      openedTimestamp: pos.openedTimestamp,
-      closedAt: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
-      closedCandleTime: Math.floor(Date.now() / 1000),
-      closedTimestamp: Date.now(),
-      pnlUsdt,
-      roePercent,
-      reason
-    };
-
-    db.saveSimulatorState(sim);
-    this.handleTradeClose(closedTrade);
-    return closedTrade;
+  finish(sim,pos,result) {
+    const {exitPrice,fees,funding,gross,reason}=result
+    const pnlUsdt = +result.pnlUsdt.toFixed(2)
+    const closedTimestamp = Date.now()
+    const trade = {...pos, paper:undefined, model:'paper-v2', exitPrice,fees,funding,gross,reason,pnlUsdt,
+      roePercent: +(pnlUsdt/pos.margin*100).toFixed(2), closedTimestamp,
+      closedCandleTime:Math.floor(closedTimestamp/1000),closedAt:new Date().toLocaleTimeString()}
+    sim.positions = sim.positions.filter(p=>p.id!==pos.id)
+    sim.balance = +(sim.balance+pos.margin+pnlUsdt).toFixed(2)
+    db.settle(sim,trade)
+    this.handleTradeClose(trade)
+    return trade
   }
 
   handleTradeClose(trade) {
     this.lastTradeTime = Date.now();
     console.log(`🔔 [TRADE CLOSED] ${trade.side} ${trade.reason}: PnL ${trade.pnlUsdt >= 0 ? '+' : ''}$${trade.pnlUsdt} (${trade.roePercent}%)`);
 
-    // 1. Record to database
-    db.recordClosedTrade(trade);
+    // Account and history have already committed together.
 
     // 2. Post-mortem analysis and strategy adaptation using the specific coin's snapshot
     const symKey = (trade.symbol || 'BTCUSDT').replace('/', '').toUpperCase();
     const coinData = this.marketData[symKey] || {};
-    const lesson = learningEngine.analyzeClosedTrade(trade, {
+    const lesson = process.env.PAPER_FREEZE_LEARNING === '1' ? null : learningEngine.analyzeClosedTrade(trade, {
       newsContext: this.newsContext,
       rsi: coinData.snapshot?.rsi,
       snapshot: coinData.snapshot,

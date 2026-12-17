@@ -1,0 +1,10 @@
+.paper-monitor {padding:16px;border:1px solid #284453;border-radius:14px;background:#101d29;color:#c4d4e3;font-size:13px;line-height:1.6}
+.paper-monitor .paper-row {display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;color:#63e5cf;letter-spacing:.05em}
+.paper-monitor button {cursor:pointer;background:#20374a;border:1px solid #455e74;color:white;padding:8px 12px;border-radius:8px}
+.paper-monitor button:disabled {opacity:.5;cursor:default}
+.paper-monitor p {margin:10px 0 0}
+.paper-monitor small {color:#a2b8cc}
+.paper-feeds {display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px;margin-top:14px}
+.paper-feeds div {display:grid;background:#0b1520;border-radius:9px;padding:10px;font-variant-numeric:tabular-nums}
+.paper-feeds span {color:#62dcb9}
+.paper-feeds [data-paused=true] span {color:#ffbd73}

@@ -2,8 +2,8 @@
  * Binance Public API and WebSocket Service
  */
 
-const BASE_URL = 'https://api.binance.com/api/v3';
-const WS_BASE_URL = 'wss://stream.binance.com:9443/ws';
+const BASE_URL = 'https://fapi.binance.com/fapi/v1';
+const WS_BASE_URL = 'wss://fstream.binance.com/market/ws';
 const PROXY_BASE_URL = typeof window !== 'undefined'
   ? `${window.location.protocol}//${window.location.host}/api/binance`
   : '/api/binance';
@@ -50,9 +50,7 @@ export async function fetchKlines(symbol = 'BTCUSDT', interval = '1h', limit = 3
   // Fast endpoints with automatic failover (Server Proxy FIRST to bypass ISP block, then Direct Mirrors)
   const endpoints = [
     `${PROXY_BASE_URL}/klines?symbol=${symbol.toUpperCase()}&interval=${interval}&limit=${limit}`,
-    `https://api.binance.com/api/v3/klines?symbol=${symbol.toUpperCase()}&interval=${interval}&limit=${limit}`,
-    `https://data-api.binance.vision/api/v3/klines?symbol=${symbol.toUpperCase()}&interval=${interval}&limit=${limit}`,
-    `https://api1.binance.com/api/v3/klines?symbol=${symbol.toUpperCase()}&interval=${interval}&limit=${limit}`
+    `https://fapi.binance.com/fapi/v1/klines?symbol=${symbol.toUpperCase()}&interval=${interval}&limit=${limit}`,
   ];
 
   let rawData = null;
@@ -133,8 +131,7 @@ export async function prefetchPopularTimeframes(activeSymbol = 'BTCUSDT') {
 export async function fetch24hrTicker(symbol = 'BTCUSDT') {
   const tickerUrls = [
     `${PROXY_BASE_URL}/ticker?symbol=${symbol.toUpperCase()}`,
-    `https://api.binance.com/api/v3/ticker/24hr?symbol=${symbol.toUpperCase()}`,
-    `https://data-api.binance.vision/api/v3/ticker/24hr?symbol=${symbol.toUpperCase()}`
+    `https://fapi.binance.com/fapi/v1/ticker/24hr?symbol=${symbol.toUpperCase()}`,
   ];
 
   for (const url of tickerUrls) {

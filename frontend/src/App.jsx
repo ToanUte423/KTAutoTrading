@@ -181,7 +181,20 @@ ${lesson ? `\n🧠 **[AI TỰ HỌC & CẢI TIẾN CHIẾN LƯỢC - GEN ${learn
         isServerOnlineRef.current = online;
       },
       onMessage: (type, payload) => {
-        if (type === 'INIT_STATE') {
+        if (type === 'AUTO_TRADE_TOGGLE') {
+          simulator.setAutoTrade(payload.isAutoTradeActive)
+          refreshSimulator()
+        } else if (type === 'ACCOUNT_RESET' || type === 'SIMULATOR_UPDATE') {
+          Object.assign(simulator.state, payload)
+          simulator.saveState()
+          refreshSimulator()
+        } else if (type === 'TRAILING_SL_UPDATE') {
+          const pos = simulator.state.positions.find(p => p.id === payload.positionId)
+          if (pos) pos.stopLoss = payload.stopLoss
+          refreshSimulator()
+        } else if (type === 'INIT_STATE') {
+          simulator.state.isAutoTradeActive = payload.status.isAutoTradeActive
+          simulator.state.initialBalance = payload.status.initialBalance
           if (payload?.status?.positions !== undefined) {
             simulator.state.positions = payload.status.positions || [];
             if (payload.status.balance !== undefined) simulator.state.balance = payload.status.balance;
@@ -238,6 +251,7 @@ ${lesson ? `\n🧠 **[AI TỰ HỌC & CẢI TIẾN CHIẾN LƯỢC - GEN ${learn
           const exists = (simulator.state.positions || []).some(p => p.id === payload.id);
           if (!exists) {
             simulator.state.positions = [...(simulator.state.positions || []), payload];
+            simulator.state.balance = payload.balanceAfter ?? simulator.state.balance;
           }
           refreshSimulator();
           if (soundEnabled) {
@@ -387,77 +401,7 @@ ${lesson ? `\n🧠 **[AI TỰ HỌC & CẢI TIẾN CHIẾN LƯỢC - GEN ${learn
     };
   }, []);
 
-  // Auto-Trade execution handler: Enters trade immediately if conditions match and no trade is currently open for this coin
-  const tryExecuteAutonomousTrade = useCallback((sig, currentCandles, currentSnap) => {
-    if (!sig || !currentSnap) return false;
-    if (!simulator.state.isAutoTradeActive) return false;
 
-    const activeCoinSym = (sig.symbol || selectedSymbol).replace('/', '').toUpperCase();
-    const hasOpenPosForCoin = (simulator.state.positions || []).some(p => (p.symbol || '').replace('/', '').toUpperCase() === activeCoinSym);
-    if (hasOpenPosForCoin) return false;
-    if (simulator.state.positions.length >= 3) return false;
-
-    const minConfidence = learningState.adaptiveParams.minConfidence || 65;
-    const isActionable = (sig.action === 'BUY' || sig.action === 'SELL') && sig.confidence >= minConfidence;
-    if (!isActionable) return false;
-
-    // Cooldown check (20 seconds between trade openings)
-    const now = Date.now();
-    if (lastAutoTradeTimeRef.current && (now - lastAutoTradeTimeRef.current < 20000)) {
-      return false;
-    }
-
-    const autoExecutionPrice = livePriceRef.current || livePrice || currentSnap.currentPrice;
-    const lastCandle = currentCandles && currentCandles.length > 0 ? currentCandles[currentCandles.length - 1] : null;
-    const candleTime = lastCandle ? lastCandle.time : Math.floor(Date.now() / 1000);
-    const safeLev = Math.min(simulator.state.leverage, learningState.adaptiveParams.maxLeverageCap || (activeCoinSym === 'SUIUSDT' ? 10 : 20));
-
-    const tradeRes = simulator.openPosition({
-      symbol: sig.pairName || `${activeCoinSym.replace('USDT', '')}/USDT`,
-      side: sig.action,
-      currentPrice: autoExecutionPrice,
-      stopLoss: sig.stopLoss,
-      takeProfit1: sig.takeProfit1,
-      leverage: safeLev,
-      candleTime
-    });
-
-    if (tradeRes.success) {
-      lastAutoTradeTimeRef.current = now;
-      refreshSimulator();
-
-      const timestamp = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-
-      if (soundEnabled) {
-        if (sig.action === 'BUY') soundAlert.playBuyAlert();
-        else if (sig.action === 'SELL') soundAlert.playSellAlert();
-      }
-
-      setToastAlert({
-        title: `⚡ [AUTO TRADE ĐÃ KHỚP LỆNH] ${sig.pairName || activeCoinSym}`,
-        message: `Đã mở vị thế ${sig.action === 'BUY' ? 'LONG' : 'SHORT'} ${safeLev}x tại $${autoExecutionPrice.toLocaleString()} | SL: $${sig.stopLoss?.toLocaleString()} | TP: $${sig.takeProfit1?.toLocaleString()}`,
-        action: sig.action,
-        time: timestamp
-      });
-
-      // Post notice to ChatBot
-      setChatMessages((prev) => [
-        ...prev,
-        {
-          role: 'assistant',
-          content: `⚡ **[AUTO TRADE VỪA KHỚP VỊ THẾ ${sig.action === 'BUY' ? 'LONG' : 'SHORT'} ${safeLev}x (${sig.pairName || activeCoinSym})]** (${timestamp})
-- 🎯 **Entry:** **$${autoExecutionPrice.toLocaleString()}**
-- 🛑 **Stop Loss (SL):** **$${sig.stopLoss?.toLocaleString()}**
-- 🚀 **Take Profit (TP):** **$${sig.takeProfit1?.toLocaleString()}**
-- 📊 **Hiển thị trực quan:** Đã mở tại **Bảng Vị Thế Đang Mở** và hiển thị **Mũi tên chỉ hướng** trực tiếp trên nến biểu đồ!`,
-          time: timestamp
-        }
-      ]);
-
-      return true;
-    }
-    return false;
-  }, [learningState.adaptiveParams, livePrice, refreshSimulator, selectedSymbol, soundEnabled]);
 
   // Prefetch popular timeframes in background on app startup for 0ms instant switching
   useEffect(() => {
@@ -602,17 +546,6 @@ ${lesson ? `\n🧠 **[AI TỰ HỌC & CẢI TIẾN CHIẾN LƯỢC - GEN ${learn
             }
             refreshSimulator();
           }
-        } else {
-          // Offline fallback mode: Client runs local simulator
-          const { triggeredEvents } = simulator.updatePriceTick(liveCandle.close, selectedSymbol);
-          if (triggeredEvents && triggeredEvents.length > 0) {
-            refreshSimulator();
-            for (const ev of triggeredEvents) {
-              handleTradeClosedOutcomeRef.current?.(ev.trade);
-            }
-          } else {
-            refreshSimulator();
-          }
         }
 
         // Only advance candle historical array on bar close to prevent continuous chart canvas redraws
@@ -701,13 +634,7 @@ ${lesson ? `\n🧠 **[AI TỰ HỌC & CẢI TIẾN CHIẾN LƯỢC - GEN ${learn
           setLivePrice(activeData.lastPrice);
           livePriceRef.current = activeData.lastPrice;
           setSnapshot((prev) => prev ? { ...prev, currentPrice: activeData.lastPrice } : prev);
-          const { triggeredEvents } = simulator.updatePriceTick(activeData.lastPrice, selectedSymbol);
-          if (triggeredEvents && triggeredEvents.length > 0) {
-            refreshSimulator();
-            for (const ev of triggeredEvents) {
-              handleTradeClosedOutcome(ev.trade);
-            }
-          }
+
         }
       }
     }
@@ -739,31 +666,7 @@ ${lesson ? `\n🧠 **[AI TỰ HỌC & CẢI TIẾN CHIẾN LƯỢC - GEN ${learn
       const isActionable = (newSig.action === 'BUY' || newSig.action === 'SELL') && newSig.confidence >= minConfidence;
       const isNewAction = newSig.action !== prevSignalActionRef.current;
 
-      // 1. Autonomous Entry & Reversal Exit: Only execute locally if server daemon is OFFLINE
-      let didOpenTrade = false;
-      if (!isServerOnlineRef.current) {
-        didOpenTrade = tryExecuteAutonomousTrade(newSig, candles, currentSnap);
-
-        // 2. Autonomous Exit / Capital Protection: If a position is open FOR THIS COIN, check if opposing strong signal triggers early exit
-        if (simulator.state.positions.length > 0) {
-          const currentCleanSym = selectedSymbol.replace('/', '').toUpperCase();
-          const activePos = simulator.state.positions.find(p => (p.symbol || '').replace('/', '').toUpperCase() === currentCleanSym);
-          if (activePos) {
-            const isOpposingReversal = (activePos.side === 'LONG' && newSig.action === 'SELL' && newSig.confidence >= 75) ||
-                                       (activePos.side === 'SHORT' && newSig.action === 'BUY' && newSig.confidence >= 75);
-            if (isOpposingReversal) {
-              const coinTicker = multiTickers?.[currentCleanSym];
-              const autoExecutionPrice = coinTicker?.lastPrice || (livePriceRef.current || livePrice || currentSnap.currentPrice);
-              const closed = simulator.closePosition(activePos.id, autoExecutionPrice, '🔄 AI Đảo Chiều Xu Hướng (Bảo Vệ Vốn)');
-              if (closed) {
-                refreshSimulator();
-                handleTradeClosedOutcomeRef.current?.(closed);
-              }
-            }
-          }
-        }
-      }
-
+      const didOpenTrade = false // Entries and exits belong to the Pi daemon.
       if (isActionable && (isNewAction || didOpenTrade)) {
         if (soundEnabled && !didOpenTrade) {
           if (newSig.action === 'BUY') soundAlert.playBuyAlert();
@@ -802,7 +705,7 @@ ${lesson ? `\n🧠 **[AI TỰ HỌC & CẢI TIẾN CHIẾN LƯỢC - GEN ${learn
     }, scanIntervalSec * 1000);
 
     return () => clearInterval(botTimer);
-  }, [isBot247Active, snapshot, candles, timeframe, selectedSymbol, scanIntervalSec, soundEnabled, refreshSimulator, newsContext, livePrice, learningState.adaptiveParams, btcDominance, tryExecuteAutonomousTrade]);
+  }, [isBot247Active, snapshot, candles, timeframe, selectedSymbol, scanIntervalSec, soundEnabled, refreshSimulator, newsContext, livePrice, learningState.adaptiveParams, btcDominance]);
 
   // 4. Trigger AI Analysis
   const handleTriggerAnalysis = useCallback(async (customQuery = null) => {
@@ -893,33 +796,20 @@ Hãy phân tích chi tiết:
   };
 
   // 6. Simulator Handlers
-  const handleToggleAutoTrade = (active) => {
-    simulator.setAutoTrade(active);
-    refreshSimulator();
-  };
+  const handleToggleAutoTrade = async (active) => {
+    if (!isServerOnline || !(await serverSync.toggleAutoTrade(active)))
+      window.alert('Không cập nhật được chế độ tự động. Kiểm tra kết nối Pi.')
+  }
 
-  const handleResetAccount = () => {
-    if (window.confirm('Khôi phục số dư về $100 USDT ban đầu và xóa lịch sử lệnh?')) {
-      serverSync.resetAccount();
-      simulator.resetAccount(100);
-      refreshSimulator();
-    }
-  };
+  const handleResetAccount = async () => {
+    if (window.confirm('Khôi phục số dư về $100 USDT ban đầu và xóa lịch sử lệnh?') &&
+        (!isServerOnline || !(await serverSync.resetAccount()))) window.alert('Không đặt lại được tài khoản.')
+  }
 
-  const handleClosePosition = (id) => {
-    const pos = (simulatorState.positions || []).find(p => p.id === id);
-    const posSym = (pos?.symbol || selectedSymbol).replace('/', '').toUpperCase();
-    const coinTicker = multiTickers?.[posSym];
-    const isCurrentSelectedCoin = selectedSymbol.replace('/', '').toUpperCase() === posSym;
-    const curPrice = coinTicker?.lastPrice || (isCurrentSelectedCoin ? (livePriceRef.current || livePrice) : null) || pos?.currentPrice || pos?.entryPrice || 0;
-
-    serverSync.closePosition(id, '⚡ Đóng tay', curPrice);
-    const closed = simulator.closePosition(id, curPrice, '⚡ Đóng tay');
-    if (closed) {
-      refreshSimulator();
-      handleTradeClosedOutcome(closed);
-    }
-  };
+  const handleClosePosition = async id => {
+    if (!isServerOnline || !(await serverSync.closePosition(id)))
+      window.alert('Chưa đóng lệnh. Kiểm tra vị thế và dữ liệu giá trên Pi.')
+  }
 
   const handleResetLearning = () => {
     if (window.confirm('Khôi phục Bộ Não Tự Học về Generation 1 ban đầu?')) {
@@ -1014,7 +904,7 @@ Hãy phân tích chi tiết:
           )}
 
           {activeTab === 'autotrade' && (
-            <AutoTradeSimulator
+            <AutoTradeSimulator online={isServerOnline}
               simulatorState={simulatorState}
               accountSummary={accountSummary}
               currentPrice={livePrice || ticker?.lastPrice || snapshot?.currentPrice}

@@ -1,3 +1,4 @@
+import PaperMonitor from './PaperMonitor'
 import { 
   Bot, 
   TrendingUp, 
@@ -20,7 +21,7 @@ import {
 import CoinIcon from './CoinIcon';
 
 export default function AutoTradeSimulator({
-  simulatorState,
+  online, simulatorState,
   accountSummary,
   currentPrice,
   multiTickers = {},
@@ -38,6 +39,7 @@ export default function AutoTradeSimulator({
   return (
     <div className="autotrade-wrapper">
 
+      <PaperMonitor online={online} active={isAutoTradeActive} toggle={onToggleAutoTrade} history={history} />
       {/* Account Performance Overview Cards */}
       <div className="autotrade-account-cards">
         {/* Equity Card */}
@@ -251,6 +253,7 @@ export default function AutoTradeSimulator({
                   </div>
                 </div>
 
+                {trade.model === 'paper-v2' && <small>Phí {trade.fees.toFixed(4)} · Funding ước tính {trade.funding.toFixed(4)} USDT</small>}
                 <div className="hist-prices font-mono">
                   <span>Entry: <strong>{fmt(trade.entryPrice)}</strong></span>
                   <span>➜</span>

@@ -11,7 +11,7 @@ import { fileURLToPath } from 'url';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const DATA_DIR = path.join(__dirname, 'data');
+const DATA_DIR = process.env.KT_DATA_DIR || path.join(__dirname, 'data');
 const DB_PATH = path.join(DATA_DIR, 'ktautotrading.db');
 const LEGACY_JSON = path.join(DATA_DIR, 'state.json');
 
@@ -301,7 +301,12 @@ migrateLegacy();
 // ─── ServerDatabase class (public API, same interface as before) ──────────────
 export class ServerDatabase {
   // ── Account / Simulator ──────────────────────────────────────────────────
-  getSimulatorState() {
+  hasPosition(symbol) {
+    this.positionLookup ??= db.prepare("SELECT 1 FROM positions WHERE replace(symbol,'/','')=? LIMIT 1")
+    return !!this.positionLookup.get(symbol)
+  }
+
+  getSimulatorState(withHistory = true) {
     const acc = db.prepare('SELECT * FROM account WHERE id=1').get();
     const positions = db.prepare('SELECT * FROM positions ORDER BY opened_ts DESC').all()
       .map(p => ({
@@ -314,7 +319,7 @@ export class ServerDatabase {
         unrealizedPnl: p.unrealized_pnl, roePercent: p.roe_percent,
         ...JSON.parse(p.extra_json || '{}')
       }));
-    const history = db.prepare('SELECT * FROM trade_history ORDER BY closed_ts DESC LIMIT 300').all()
+    const history = !withHistory ? [] : db.prepare('SELECT * FROM trade_history ORDER BY closed_ts DESC LIMIT 300').all()
       .map(t => ({
         id: t.id, symbol: t.symbol, side: t.side,
         entryPrice: t.entry_price, exitPrice: t.exit_price,
@@ -336,6 +341,29 @@ export class ServerDatabase {
     };
   }
 
+  settle(sim, trade) {
+    db.transaction(() => {
+      if (db.prepare('SELECT 1 FROM trade_history WHERE id=?').get(trade.id))
+        throw new Error('Duplicate settlement')
+      this.saveSimulatorState(sim)
+      this.recordClosedTrade(trade)
+    })()
+  }
+
+  riskSnapshot(now = Date.now()) {
+    const day = new Date(now).toISOString().slice(0, 10)
+    const dayPnl = db.prepare('SELECT total_pnl FROM daily_stats WHERE date_key=?').get(day)?.total_pnl ?? 0
+    const recent = db.prepare('SELECT closed_ts,pnl_usdt FROM trade_history ORDER BY closed_ts DESC,rowid DESC LIMIT 5').all()
+    let losses = 0
+    for (const row of recent) {
+      if (row.pnl_usdt >= 0) break
+      losses++
+    }
+    const hours = losses >= 5 ? 12 : losses >= 3 ? 2 : 0
+    const lastClose = recent[0]?.closed_ts || 0
+    return {dayPnl, losses, lastClose, resumeAt: lastClose + hours * 3600000}
+  }
+
   saveSimulatorState(simState) {
     const tx = db.transaction(() => {
       // Update account fields
@@ -353,6 +381,7 @@ export class ServerDatabase {
           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
         for (const pos of (simState.positions || [])) {
           const extra = {
+            paper: pos.paper,
             isBreakEvenSet: Boolean(pos.isBreakEvenSet),
             trailingActive: Boolean(pos.trailingActive),
             peakPrice: pos.peakPrice || pos.entryPrice
@@ -411,8 +440,8 @@ export class ServerDatabase {
     const ts = trade.closedTimestamp || Date.now();
     const d = new Date(ts);
     const dateKey  = d.toISOString().split('T')[0];
-    const monthKey = `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}`;
-    const yearKey  = `${d.getFullYear()}`;
+    const monthKey = dateKey.slice(0,7);
+    const yearKey  = dateKey.slice(0,4);
     const pnl = parseFloat((trade.pnlUsdt || 0).toFixed(2));
 
     const tx = db.transaction(() => {
@@ -430,7 +459,7 @@ export class ServerDatabase {
           trade.reason||'', trade.openedAt||'', trade.closedAt||'',
           trade.openedTimestamp||ts, ts,
           dateKey, monthKey, yearKey,
-          trade.candleTime||null, '{}'
+          trade.candleTime||null, JSON.stringify({fees:trade.fees, funding:trade.funding, gross:trade.gross, model:trade.model})
         );
 
       // Update aggregates
@@ -451,7 +480,7 @@ export class ServerDatabase {
         pnlUsdt: t.pnl_usdt, roePercent: t.roe_percent,
         reason: t.reason, openedAt: t.opened_at, closedAt: t.closed_at,
         openedTimestamp: t.opened_ts, closedTimestamp: t.closed_ts,
-        date: t.date_key, candleTime: t.candle_time
+        date: t.date_key, candleTime: t.candle_time, ...JSON.parse(t.extra_json || "{}")
       }));
 
     const daily = db.prepare('SELECT * FROM daily_stats ORDER BY date_key DESC').all()

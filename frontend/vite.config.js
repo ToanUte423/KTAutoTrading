@@ -9,11 +9,8 @@ export default defineConfig({
     port: 5173,
     allowedHosts: ['ktautotrading.toanute423.space', 'localhost', '127.0.0.1'],
     proxy: {
-      '/api/news': {
-        target: 'https://cointelegraph.com/rss',
-        changeOrigin: true,
-        rewrite: () => ''
-      }
+      '/api': { target: 'http://127.0.0.1:5001', changeOrigin: true },
+      '/ws': { target: 'ws://127.0.0.1:5001', ws: true }
     }
   }
 })

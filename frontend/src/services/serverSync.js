@@ -8,13 +8,13 @@ const isLocalhost = typeof window !== 'undefined' &&
   (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1');
 
 const getWsUrl = () => {
-  if (isLocalhost) return `ws://localhost:5001/ws`;
+  if (isLocalhost && window.location.port === "5001") return `ws://localhost:5001/ws`;
   const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
   return `${proto}//${window.location.host}/ws`;
 };
 
 const getHttpUrl = () => {
-  if (isLocalhost) return 'http://localhost:5001';
+  if (isLocalhost && window.location.port === "5001") return 'http://localhost:5001';
   return `${window.location.protocol}//${window.location.host}`;
 };
 
@@ -109,6 +109,12 @@ export class ServerSyncService {
     return null;
   }
 
+  async paperHealth() {
+    const r = await fetch(`${getHttpUrl()}/api/paper/health`, {signal:AbortSignal.timeout(4000),cache:'no-store'})
+    if (!r.ok) throw new Error('Paper health unavailable')
+    return r.json()
+  }
+
   async resetAccount() {
     try {
       const res = await fetch(`${getHttpUrl()}/api/account/reset`, { method: 'POST' });
@@ -119,9 +125,9 @@ export class ServerSyncService {
     return null;
   }
 
-  async toggleAutoTrade() {
+  async toggleAutoTrade(active) {
     try {
-      const res = await fetch(`${getHttpUrl()}/api/auto-trade/toggle`, { method: 'POST' });
+      const res = await fetch(`${getHttpUrl()}/api/auto-trade/toggle`, {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({active})});
       if (res.ok) return await res.json();
     } catch (e) {
       console.warn('Failed to toggle auto trade on server:', e);
