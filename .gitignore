@@ -45,3 +45,7 @@ Thumbs.db
 *.sln
 *.sw?
 /backend/server/data/lab/
+
+/market-cache/
+/reports/
+/research/__pycache__/
