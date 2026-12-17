@@ -8,3 +8,6 @@
 .paper-feeds div {display:grid;background:#0b1520;border-radius:9px;padding:10px;font-variant-numeric:tabular-nums}
 .paper-feeds span {color:#62dcb9}
 .paper-feeds [data-paused=true] span {color:#ffbd73}
+.kt-lab {border-top:1px solid #284453;margin-top:14px;padding-top:14px}
+.kt-lab details {margin:8px 0;background:#0b1520;padding:10px;border-radius:8px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.kt-lab summary {cursor:pointer;color:#cde7fa}

@@ -1,3 +1,4 @@
+import {Lab,permits} from './lab/controller.mjs'
 /**
  * KTAutoTrading Autonomous 24/7 Server-Side Trading Engine for Raspberry Pi 5
  * Runs continuously in the background, independent of any browser session.
@@ -50,6 +51,8 @@ class BotEngine {
     this.latestLiveCandle = null;
     this.newsContext = null;
     this.lastTradeTime = 0;
+    this.lab = new Lab()
+    this.requireAI = process.env.KT_AI_FILTER === "1"
     this.audit = new SignalAudit(sqliteDb);
     this.quotes = {};
     this.metrics = {};
@@ -180,6 +183,7 @@ class BotEngine {
 
     // 3. Connect Binance WebSocket
     this.connectWebSocket();
+    this.lab.start(SUPPORTED_SYMBOLS,costs)
     setInterval(() => {
       if (this.ws && Date.now()-this.lastMessage > 30000) this.ws.terminate()
     }, 10000);
@@ -435,7 +439,7 @@ class BotEngine {
 
   health() {
     this.checkCircuitBreakerConditions()
-    return {mode:'PAPER', audit:this.audit.summary(), costs, risk:this.circuitBreaker,
+    return {mode:'PAPER', lab:{...this.lab.status(),filter:this.requireAI}, audit:this.audit.summary(), costs, risk:this.circuitBreaker,
       feeds:SUPPORTED_SYMBOLS.map(symbol => ({symbol, blocked:this.blockReason(symbol),
         ageMs:this.quotes[symbol] ? Date.now()-this.quotes[symbol].time : null,
         funding:this.metrics[symbol]?.fundingRate}))}
@@ -923,6 +927,7 @@ class BotEngine {
       const isActionable = (signal.action === 'BUY' || signal.action === 'SELL') && signal.confidence >= minConf;
 
       if (isActionable) {
+        if (this.requireAI && !permits(this.lab.results[sym],signal.action)) continue
         this.executeAutonomousEntry(sym, signal);
       }
     }

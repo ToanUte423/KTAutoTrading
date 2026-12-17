@@ -1,3 +1,4 @@
+import ResearchPanel from './ResearchPanel'
 import { useEffect, useState } from 'react'
 import { serverSync } from '../services/serverSync'
 import './PaperMonitor.css'
@@ -43,6 +44,7 @@ export default function PaperMonitor({online, active, toggle, history}) {
       {health.audit.map(row=><p key={row.passed}>{row.passed?'Đạt ngưỡng':'Dưới ngưỡng'} · {row.n} mẫu · {row.meanPct==null?'Đang chờ':row.meanPct.toFixed(3)+'%'} · Lỡ {row.missed} mẫu</p>)}
       <small>Biến động trung bình theo hướng tín hiệu sau 1 giờ, trước phí và đòn bẩy. Chỉ tính tín hiệu đã qua các bộ lọc trước ngưỡng điểm.</small>
     </details>}
+    {online && <ResearchPanel lab={health?.lab} />}
     {!!sample.length && <p>{sample.length} lệnh v2 gần nhất · Lãi ròng {net.toFixed(2)} USDT · Phí {sum('fees').toFixed(2)} · Trung bình {(net/sample.length).toFixed(3)} · Profit factor {loss ? (1+net/loss).toFixed(2) : '—'}</p>}
   </section>
 }
