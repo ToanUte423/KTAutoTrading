@@ -31,3 +31,23 @@ const ok={now:200,lastTick:199,maxAge:5,dayPnl:0,lossLimit:10,synced:true,resume
 for(const [name,params,result] of [['ready',{},null],['stale',{lastTick:190},'DATA'],
  ['offline',{synced:false},'DATA'],['loss',{dayPnl:-10},'DAILY_LOSS'],['pause',{resumeAt:201},'COOLDOWN']])
  test(name,()=>assert.equal(entryBlock({...ok,...params}),result))
+import {staged,summarize,settlePaper} from '../backend/server/paperExecution.mjs'
+test('short gap fills both targets, serializes and never repeats',()=>{
+  const start=staged(openPaper({...base,side:'SHORT',takeProfit:95,stopLoss:110}),90)
+  const half=tick(start,evt(89),{triggerRoe:25,lockRatio:0.6})
+  assert.equal(half.legs.length,2)
+  assert.equal(half.qty,0.2*start.qty)
+  const restored=tick(JSON.parse(JSON.stringify(half)),evt(88,3))
+  assert.equal(restored.credited,half.credited)
+  const final=summarize(settlePaper(restored,88,'manual'))
+  assert.ok(Math.abs(final.exitPrice-88.8)<1e-8)
+  assert.ok(Math.abs(final.pnlUsdt-(final.gross-final.fees))<1e-8)
+})
+test('partial then stop allocates funding on remaining quantity',()=>{
+  const start=staged(p,120)
+  const half=tick(start,evt(110))
+  const after=fund(half,{time:103,symbol:p.symbol,mark:100,rate:0.001})
+  const final=summarize(tick(after,evt(90,4)))
+  assert.equal(final.funding,0.05)
+  assert.equal(final.legs.length,2)
+})

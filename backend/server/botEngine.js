@@ -13,7 +13,7 @@ import { telegramService } from './telegramService.js';
 
 const BINANCE_REST_URL = 'https://fapi.binance.com/fapi/v1';
 export const SUPPORTED_SYMBOLS = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'SUIUSDT'];
-import {openPaper, tick, fund, settlePaper, entryBlock} from './paperExecution.mjs'
+import {openPaper, staged, summarize, tick, fund, settlePaper, entryBlock} from './paperExecution.mjs'
 const streams = SUPPORTED_SYMBOLS.flatMap(sym => ['kline_1h','aggTrade'].map(t => sym.toLowerCase()+'@'+t))
 const BINANCE_COMBINED_WS_URL = 'wss://fstream.binance.com/market/stream?streams='+streams.join('/')
 const costs = {feeBps: Number(process.env.PAPER_FEE_BPS ?? 5), slipBps: Number(process.env.PAPER_SLIP_BPS ?? 2)}
@@ -775,7 +775,15 @@ class BotEngine {
       }
     }
     const moved = next.stopLoss !== pos.stopLoss
-    if (!pos.paper || moved || state !== old || time-old.lastTime >= 10000) {
+    const partial = next.legs?.length !== old.legs?.length
+    if (partial) {
+      sim.balance = +(sim.balance+next.credited-old.credited).toFixed(2)
+      pos.margin=next.margin
+      pos.notionalValue=next.margin*next.leverage
+      pos.btcAmount=pos.coinAmount=next.qty
+      pos.takeProfit=next.takeProfit
+    }
+    if (partial || !pos.paper || moved || state !== old || time-old.lastTime >= 10000) {
       pos.paper = next
       pos.currentPrice = price
       pos.peakPrice = next.peakPrice
@@ -783,8 +791,13 @@ class BotEngine {
       pos.roePercent = roe
       pos.unrealizedPnl = pos.margin*roe/100
       db.saveSimulatorState(sim)
+      if (partial) {
+        this.broadcast('SIMULATOR_UPDATE',db.getSimulatorState())
+        const paid=next.legs.reduce((s,l)=>s+l.pnlUsdt,0)
+        telegramService.sendMessage(`PAPER · ${sym} TP${next.legs.length} · Đã chốt ${next.legs.length===1?50:80}% · PnL phần đã chốt ${paid.toFixed(3)} USDT`)
+      }
       if (moved) {
-        const trailing = roe >= r.trailingStartRoeTrigger
+        const trailing = next.legs?.length || roe >= r.trailingStartRoeTrigger
         this.broadcast('TRAILING_SL_UPDATE',{positionId:pos.id,stopLoss:pos.stopLoss,stage:trailing?'TRAILING':'BREAK_EVEN',roePercent:roe})
         if (trailing) telegramService.notifyTrailingLock(pos,next.sign*(pos.stopLoss-pos.entryPrice)/pos.entryPrice*pos.leverage*100,pos.stopLoss)
         else telegramService.notifyTrailingBreakeven(pos,roe)
@@ -827,21 +840,21 @@ class BotEngine {
 
         // 1.1 TƯ DUY CHỐT LỜI KHI CHẠM CẢN / VỀ HỖ TRỢ (Tối ưu hóa bảo toàn vốn & lợi nhuận):
         // - Đang giữ LONG: Giá tiến vào Vùng Cản R1 và vị thế đang có lãi dương (>= 2.0% ROE)
-        if (isLong && res1 && curP >= res1 * 0.995 && (activePos.roePercent >= 2.0 || curP > activePos.entryPrice)) {
+        if (!activePos.paper?.targets && isLong && res1 && curP >= res1 * 0.995 && (activePos.roePercent >= 2.0 || curP > activePos.entryPrice)) {
           console.log(`🎯 [RESISTANCE TP TRIGGER] ${activePos.symbol} (LONG) chạm Vùng Cản R1 ($${res1}) với lãi +${activePos.roePercent}% ROE. Kích hoạt chốt lời bảo toàn lợi nhuận!`);
           this.closePositionManually(activePos.id, `🎯 Chốt Lời Tại Vùng Kháng Cự R1 ($${res1})`, curP);
           continue;
         }
 
         // - Đang giữ SHORT: Giá rơi về Vùng Hỗ Trợ S1 và vị thế đang có lãi dương (>= 2.0% ROE)
-        if (isShort && sup1 && curP <= sup1 * 1.005 && (activePos.roePercent >= 2.0 || curP < activePos.entryPrice)) {
+        if (!activePos.paper?.targets && isShort && sup1 && curP <= sup1 * 1.005 && (activePos.roePercent >= 2.0 || curP < activePos.entryPrice)) {
           console.log(`🎯 [SUPPORT TP TRIGGER] ${activePos.symbol} (SHORT) rơi về Vùng Hỗ Trợ S1 ($${sup1}) với lãi +${activePos.roePercent}% ROE. Kích hoạt chốt lời bảo toàn lợi nhuận!`);
           this.closePositionManually(activePos.id, `🎯 Chốt Lời Tại Vùng Hỗ Trợ S1 ($${sup1})`, curP);
           continue;
         }
 
         // 1.2 LIÊN ĐỚI VĨ MÔ TỪ BTC: Nếu Altcoin đang mở vị thế mà BTC chạm Cản/Hỗ trợ khung lớn
-        if (sym !== 'BTCUSDT') {
+        if (!activePos.paper?.targets && sym !== 'BTCUSDT') {
           const btcSnap = this.marketData['BTCUSDT']?.snapshot;
           const btcP = this.marketData['BTCUSDT']?.currentPrice;
           const btcRes1 = btcSnap?.supportResistance?.resistance1;
@@ -998,7 +1011,7 @@ class BotEngine {
     };
 
     try {
-      newPosition.paper = openPaper({...newPosition, ...quote, ...costs, symbol:sym, time:newPosition.openedTimestamp})
+      newPosition.paper = staged(openPaper({...newPosition, ...quote, ...costs, symbol:sym, time:newPosition.openedTimestamp}),signal.takeProfit2)
     } catch (error) {
       console.warn('Paper entry rejected',sym,error.message)
       return
@@ -1028,14 +1041,15 @@ class BotEngine {
   }
 
   finish(sim,pos,result) {
-    const {exitPrice,fees,funding,gross,reason}=result
+    result=summarize(result)
+    const {exitPrice,fees,funding,gross,reason,margin,legs}=result
     const pnlUsdt = +result.pnlUsdt.toFixed(2)
     const closedTimestamp = Date.now()
-    const trade = {...pos, paper:undefined, model:'paper-v2', exitPrice,fees,funding,gross,reason,pnlUsdt,
-      roePercent: +(pnlUsdt/pos.margin*100).toFixed(2), closedTimestamp,
+    const trade = {...pos, margin,legs,notionalValue:margin*pos.leverage,btcAmount:result.qty,coinAmount:result.qty,paper:undefined, model:'paper-v2', exitPrice,fees,funding,gross,reason,pnlUsdt,
+      roePercent: +(pnlUsdt/margin*100).toFixed(2), closedTimestamp,
       closedCandleTime:Math.floor(closedTimestamp/1000),closedAt:new Date().toLocaleTimeString()}
     sim.positions = sim.positions.filter(p=>p.id!==pos.id)
-    sim.balance = +(sim.balance+pos.margin+pnlUsdt).toFixed(2)
+    sim.balance = +(sim.balance+margin+pnlUsdt-result.credited).toFixed(2)
     db.settle(sim,trade)
     this.handleTradeClose(trade)
     return trade

@@ -37,17 +37,18 @@ export function tick(p, {symbol, price, time, tradeId}, trailing) {
   const next = {...p, lastTime:time, lastId:tradeId}
   const sl = (price-p.stopLoss)*p.sign <= 0
   const tp = (price-p.takeProfit)*p.sign >= 0
-  if (sl || tp) {
+  if (sl || (tp && !p.targets)) {
     // Both exits are modeled as market orders at first observed price, including gaps.
     return settlePaper(next, price, sl?'SL':'TP')
   }
+  if (p.targets) reduceAtTargets(next,price)
   if (p.sign*(price-p.peakPrice)>0) next.peakPrice = price
   if (trailing) {
     const {triggerRoe,lockRatio} = trailing
     positive(triggerRoe,lockRatio)
     if (lockRatio >= 1) throw new RangeError('Invalid trailing lock')
     const gain = price-p.entryPrice
-    if (p.sign*gain/p.entryPrice*p.leverage*100 >= triggerRoe) {
+    if (next.legs?.length || p.sign*gain/p.entryPrice*p.leverage*100 >= triggerRoe) {
       const stop = p.entryPrice+gain*lockRatio
       if ((stop-p.stopLoss)*p.sign>0) next.stopLoss = stop
     }
@@ -74,4 +75,40 @@ export function settlePaper(p, price, reason) {
   const pnlUsdt = Math.max(-p.margin, gross-fees-p.funding)
   return {...p, closed:true, closedTimestamp:p.lastTime, reason,
     exitPrice, gross, fees, pnlUsdt, roePercent:100*pnlUsdt/p.margin}
+}
+
+// Opt in at entry. Positions saved by older releases keep their single target.
+export function staged(p,second) {
+  const fallback=p.takeProfit+(p.takeProfit-p.entryPrice)*0.5
+  const tp2=Number.isFinite(second) && second>0 && (second-p.takeProfit)*p.sign>0
+    ? second : (fallback>0?fallback:p.takeProfit/2)
+  return {...p,targets:[p.takeProfit,tp2],legs:[],initialQty:p.qty,initialMargin:p.margin,credited:0}
+}
+
+function reduceAtTargets(p,price) {
+  while (p.legs.length<2 && (price-p.targets[p.legs.length])*p.sign>=0) {
+    const fraction=p.legs.length===0?0.5:0.3
+    const qty=p.initialQty*fraction
+    const allocated=p.funding*qty/p.qty
+    const margin=p.initialMargin*fraction
+    const {exitPrice,fees,gross,pnlUsdt}=settlePaper({...p,qty,margin,funding:allocated},price,'TP')
+    p.legs=[...p.legs,{fraction,qty,exitPrice,fees,gross,funding:allocated,pnlUsdt,time:p.lastTime}]
+    const left=p.legs.length===1?0.5:0.2
+    p.qty=p.initialQty*left
+    p.margin=p.initialMargin*left
+    p.funding-=allocated
+    p.takeProfit=p.targets[1]
+    p.credited=+(p.initialMargin-p.margin+p.legs.reduce((s,l)=>s+l.pnlUsdt,0)).toFixed(2)
+  }
+}
+
+export function summarize(p) {
+  if (!p.legs?.length) return {...p,credited:0}
+  const final={qty:p.qty,exitPrice:p.exitPrice,gross:p.gross,funding:p.funding,
+    pnlUsdt:p.pnlUsdt,fees:p.fees,time:p.lastTime,fraction:p.qty/p.initialQty}
+  const legs=[...p.legs,final]
+  const total=key=>legs.reduce((s,l)=>s+l[key],0)
+  const exitPrice=legs.reduce((s,l)=>s+l.fraction*l.exitPrice,0)
+  return {...p,legs,exitPrice,margin:p.initialMargin,qty:p.initialQty,
+    gross:total('gross'),fees:total('fees'),funding:total('funding'),pnlUsdt:total('pnlUsdt')}
 }

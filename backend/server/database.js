@@ -459,7 +459,7 @@ export class ServerDatabase {
           trade.reason||'', trade.openedAt||'', trade.closedAt||'',
           trade.openedTimestamp||ts, ts,
           dateKey, monthKey, yearKey,
-          trade.candleTime||null, JSON.stringify({fees:trade.fees, funding:trade.funding, gross:trade.gross, model:trade.model})
+          trade.candleTime||null, JSON.stringify({fees:trade.fees, funding:trade.funding, gross:trade.gross, model:trade.model, legs:trade.legs})
         );
 
       // Update aggregates

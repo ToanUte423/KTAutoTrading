@@ -34,3 +34,9 @@ Kịch bản dừng lỗ là kiểm tra độ nhạy sau khi chọn, dùng cùng
 - all.csv gồm 75 cấu hình × 3 giai đoạn. by_frame.csv giữ cấu hình chọn bằng giai đoạn huấn luyện. holdout.csv tổng hợp 2025. leader trùng với 1d. multiframe là cấu hình tham chiếu đồng thuận giữ 4 nến 15 phút.
 - equity.csv ghi tài sản tại giá mở mỗi 15 phút. marked_dd_pct tính tỷ lệ sụt giảm so với đỉnh tài sản. dd_pct tính sụt giảm số dư đã chốt chia vốn ban đầu.
 - Nhật ký từng khung dùng UTC. side = 1 cho Long, −1 cho Short. net = gross − cost − funding, tính bằng USDT. adverse_pct là mức giá đi ngược lớn nhất, không phải tỷ lệ thanh lý. mae5 và mae9 đếm lệnh đi ngược ít nhất 5% và 9%. stop_net là PnL thay thế khi thêm SL 2%, stop_bar_utc là nến thoát trong kịch bản này.
+
+## So sánh chốt lời từng phần
+
+Chạy `python research/partial.py market-cache reports` sau backtest.py. Đối chiếu cùng lịch vào lệnh năm 2025, SL cách giá vào 2%, chốt hết tại +2% theo chiều thuận so với chốt 50% tại +2%, 30% tại +4%, giữ 20% còn lại. Sau TP1, mức dừng giữ 60% biên độ có lợi và cập nhật cho nến 15 phút kế tiếp. Khi cùng nến chạm cả dừng và mục tiêu thì ưu tiên dừng. Đến hạn đóng phần còn lại. Không tái nhập sớm. Các tệp tp_*.csv ghi single và staged theo USDT, exit là hạn cuối theo lịch. tp_summary.csv dùng phần trăm trên vốn ban đầu. Không cộng kịch bản multiframe với 15m.
+
+Đây là thử nghiệm bổ sung sau khi xem 2025. Khác với bot dùng mức TP động theo tín hiệu, cập nhật trailing theo tick và có thể thoát khi đảo chiều. Không mô phỏng thanh lý theo Mark Price. Các kết quả chỉ dùng để nghiên cứu.

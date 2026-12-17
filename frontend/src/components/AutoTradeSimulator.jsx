@@ -176,6 +176,10 @@ export default function AutoTradeSimulator({
                   </div>
                 </div>
 
+                {pos.paper?.targets && <small>
+                  TP1 (50%) {fmt(pos.paper.targets[0])} · TP2 (30%) {fmt(pos.paper.targets[1])} · Trailing 20%<br/>
+                  Còn {Math.round(100*pos.paper.qty/pos.paper.initialQty)}% · PnL đã chốt {pos.paper.legs.reduce((s,l)=>s+l.pnlUsdt,0).toFixed(3)} USDT
+                </small>}
                 {/* Position Details Grid */}
                 <div className="pos-details-grid font-mono">
                   <div className="detail-item">
@@ -188,7 +192,7 @@ export default function AutoTradeSimulator({
                   </div>
                   <div className="detail-item">
                     <span className="d-label">Chốt lời (TP):</span>
-                    <span className="d-val text-green">{fmt(pos.takeProfit)}</span>
+                    <span className="d-val text-green">{pos.paper?.legs?.length===2?'Trailing':fmt(pos.takeProfit)}</span>
                   </div>
                   <div className="detail-item">
                     <span className="d-label">Cắt lỗ (SL):</span>
@@ -253,6 +257,7 @@ export default function AutoTradeSimulator({
                   </div>
                 </div>
 
+                {trade.legs?.length>0 && <small>{trade.legs.map(l=>Math.round(l.fraction*100)+'% @ '+fmt(l.exitPrice)).join(' · ')}</small>}
                 {trade.model === 'paper-v2' && <small>Phí {trade.fees.toFixed(4)} · Funding ước tính {trade.funding.toFixed(4)} USDT</small>}
                 <div className="hist-prices font-mono">
                   <span>Entry: <strong>{fmt(trade.entryPrice)}</strong></span>

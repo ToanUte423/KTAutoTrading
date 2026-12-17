@@ -107,7 +107,9 @@ class TelegramService {
       `• Vị thế: *${sideIcon} ${pos.leverage || 10}x (${sym})*\n` +
       `• Giá vào (Entry): *$${this.formatPrice(pos.entryPrice, sym)}*\n` +
       `• Cắt lỗ (SL): *$${this.formatPrice(pos.stopLoss, sym)}*\n` +
-      `• Chốt lời (TP): *$${this.formatPrice(pos.takeProfit, sym)}*\n` +
+      (pos.paper?.targets
+        ? `• TP1 (50%) $${this.formatPrice(pos.paper.targets[0],sym)} · TP2 (30%) $${this.formatPrice(pos.paper.targets[1],sym)} · Trailing 20%\n`
+        : `• Chốt lời (TP): *$${this.formatPrice(pos.takeProfit, sym)}*\n`) +
       `• Ký quỹ (Margin): *$${pos.margin || 10} USDT*\n` +
       `• Lý do: _${reason}_\n\n` +
       `⏰ _${new Date().toLocaleTimeString('vi-VN')} | Raspberry Pi 5 Autonomous Engine_`;
