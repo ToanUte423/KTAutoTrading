@@ -118,3 +118,74 @@ test('partial profit is credited once before manual exit and persisted as one tr
   assert.equal(db.getSimulatorState().history.length,1)
   assert.ok(Math.abs(trade.gross-trade.fees-trade.funding-trade.pnlUsdt)<0.0051)
 })
+
+test('council gates an actual paper entry, keeps risk locks, and consumes a decision once',t=>{
+  t.mock.timers.enable({apis:["Date"],now:Date.UTC(2026,0,2,0,2)})
+  const {council:c}=bot
+  const saved={team:c.team,chart:c.quarter,hour:c.hour,feed:c.feed,requireAI:bot.requireAI}
+  t.after(()=>{
+    Object.assign(c,{team:saved.team,quarter:saved.chart,hour:saved.hour,feed:saved.feed})
+    bot.requireAI=saved.requireAI
+    c.books.reset()
+    db.resetAccount()
+  })
+  db.resetAccount()
+  bot.requireAI=false
+  bot.checkCircuitBreakerConditions()
+  bot.lastTradeTime=0
+  bot.quotes={}
+  bot.lastTicks={}
+  c.team={mode:'rules',required:false,ready:false}
+  const t0=Date.now(), H=3600000,Q=900000
+  const rows=(n,step)=>Array.from({length:n},(_,i)=>({
+    t:(Math.floor(t0/step)+i-n)*step,o:101,h:102,l:100,c:101,v:10
+  }))
+  c.hour={[sym]:rows(724,H)}
+  c.hour[sym][300].l=98
+  c.quarter={[sym]:rows(26,Q)}
+  Object.assign(c.quarter[sym].at(-1),{o:100,l:98})
+  bot.metrics[sym]={fundingRate:0,mark:101,updatedAt:t0,nextFundingTime:t0+H}
+  for(let i=0;i<8;i++) bot.handlePriceTick(sym,101,t0-(7-i)*10000,i,4000,false)
+  const attempt=()=>bot.considerEntry(sym,{...signal,confidence:95},db.getSimulatorState(false),12345)
+  c.feed=null
+  attempt()
+  assert.equal(c.reports[sym].final.view,'WAIT')
+  assert.equal(db.getSimulatorState().positions.length,0)
+  c.feed={at:t0,count:1,items:[]}
+  bot.macroNewsFilter.isBlocked=true
+  attempt()
+  assert.equal(c.reports[sym].final.view,'LONG')
+  assert.equal(db.getSimulatorState().positions.length,0)
+  bot.macroNewsFilter.isBlocked=false
+  sqliteDb.exec("CREATE TRIGGER failure BEFORE INSERT ON council_log BEGIN SELECT RAISE(ABORT,'log fail'); END")
+  try {assert.throws(attempt,/log fail/)}
+  finally {sqliteDb.exec('DROP TRIGGER failure')}
+  assert.equal(db.getSimulatorState().positions.length,0)
+  attempt()
+  const [pos]=db.getSimulatorState().positions
+  assert.equal(pos.paper.councilId,c.reports[sym].id)
+  assert.equal(pos.paper.targets.length,2)
+  assert.equal(c.history(sym).find(r=>r.position)?.position.id,pos.id)
+  t.mock.timers.tick(500)
+  bot.handlePriceTick(sym,101.6,Date.now(),8,4000,false)
+  assert.ok(bot.closePositionManually(pos.id,'test'))
+  bot.lastTradeTime=0
+  attempt()
+  assert.equal(db.getSimulatorState().positions.length,0)
+  assert.match(c.reports[sym].gate,/Đã dùng/)
+})
+
+test('no news sentiment is neutral and the macro block expires from publication',async t=>{
+  const c=bot.council
+  const original=c.request
+  t.after(()=>{c.request=original})
+  const published=Math.floor((Date.now()-35*60000)/1000)*1000
+  c.request=async()=>new Response('<item><title>FOMC meeting</title><pubDate>'+
+    new Date(published).toUTCString()+'</pubDate></item>')
+  await bot.updateNewsContext()
+  assert.equal(bot.newsContext.sentiment,'neutral')
+  assert.equal(bot.newsContext.bullPercent,50)
+  assert.equal(bot.macroNewsFilter.expiresAt,published+45*60000)
+  await bot.updateNewsContext()
+  assert.equal(bot.macroNewsFilter.expiresAt,published+45*60000)
+})

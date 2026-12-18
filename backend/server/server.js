@@ -3,7 +3,7 @@ import {fileURLToPath} from 'node:url';
 import http from 'http';
 import { WebSocketServer, WebSocket } from 'ws';
 import cors from 'cors';
-import { botEngine } from './botEngine.js';
+import { botEngine, SUPPORTED_SYMBOLS } from './botEngine.js';
 import { serverDb } from './database.js';
 import { telegramService } from './telegramService.js';
 
@@ -16,6 +16,12 @@ app.use(cors());
 app.use(express.json());
 app.use(express.static(fileURLToPath(new URL('../../frontend/dist/', import.meta.url))))
 app.get('/api/paper/health', (req,res) => res.json(botEngine.health()))
+
+app.get('/api/paper/council/:symbol', (req,res) => {
+  const symbol=req.params.symbol.toUpperCase()
+  if (!SUPPORTED_SYMBOLS.includes(symbol)) return res.sendStatus(404)
+  res.json(botEngine.council.history(symbol))
+})
 
 // 1. Get Live Bot Status & Metrics
 app.get('/api/status', (req, res) => {

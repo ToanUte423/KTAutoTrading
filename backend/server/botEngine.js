@@ -1,3 +1,5 @@
+import {Council} from './council/desk.mjs'
+import {M, Q, endOf} from './council/evidence.mjs'
 import {Lab,permits} from './lab/controller.mjs'
 /**
  * KTAutoTrading Autonomous 24/7 Server-Side Trading Engine for Raspberry Pi 5
@@ -53,6 +55,7 @@ class BotEngine {
     this.lastTradeTime = 0;
     this.lab = new Lab()
     this.requireAI = process.env.KT_AI_FILTER === "1"
+    this.council = new Council(sqliteDb, SUPPORTED_SYMBOLS)
     this.audit = new SignalAudit(sqliteDb);
     this.quotes = {};
     this.metrics = {};
@@ -183,6 +186,7 @@ class BotEngine {
 
     // 3. Connect Binance WebSocket
     this.connectWebSocket();
+    this.council.start()
     this.lab.start(SUPPORTED_SYMBOLS,costs)
     setInterval(() => {
       if (this.ws && Date.now()-this.lastMessage > 30000) this.ws.terminate()
@@ -439,7 +443,7 @@ class BotEngine {
 
   health() {
     this.checkCircuitBreakerConditions()
-    return {mode:'PAPER', lab:{...this.lab.status(),filter:this.requireAI}, audit:this.audit.summary(), costs, risk:this.circuitBreaker,
+    return {mode:'PAPER', council:this.council.status(db.getSimulatorState(false).positions), lab:{...this.lab.status(),filter:this.requireAI}, audit:this.audit.summary(), costs, risk:this.circuitBreaker,
       feeds:SUPPORTED_SYMBOLS.map(symbol => ({symbol, blocked:this.blockReason(symbol),
         ageMs:this.quotes[symbol] ? Date.now()-this.quotes[symbol].time : null,
         funding:this.metrics[symbol]?.fundingRate}))}
@@ -495,7 +499,7 @@ class BotEngine {
               const sig = snap ? generateBuiltinSignal(
                 snap,
                 candles,
-                this.newsContext,
+                null,
                 learningEngine.state.adaptiveParams,
                 this.btcDominance,
                 sym
@@ -529,115 +533,34 @@ class BotEngine {
   }
 
   async updateNewsContext() {
-    try {
-      // News sentiment analysis & High-Impact Macro Filter from Live RSS feeds
-      const sources = [
-        'https://cointelegraph.com/rss',
-        'https://decrypt.co/feed',
-        'https://cryptoslate.com/feed/'
-      ];
-
-      let articles = [];
-
-      for (const url of sources) {
-        try {
-          const res = await fetch(url, {
-            headers: {
-              'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
-              'Accept': 'application/rss+xml, application/xml, text/xml'
-            },
-            signal: AbortSignal.timeout(6000)
-          });
-          if (res.ok) {
-            const xml = await res.text();
-            const itemMatches = xml.match(/<item[\s\S]*?<\/item>/gi) || [];
-            for (const item of itemMatches.slice(0, 20)) {
-              const titleM = item.match(/<title>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/title>/i);
-              const descM = item.match(/<description>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/description>/i);
-              const title = titleM ? titleM[1].replace(/<!\[CDATA\[|\]\]>/g, '').trim() : '';
-              const desc = descM ? descM[1].replace(/<[^>]+>/g, '').replace(/<!\[CDATA\[|\]\]>/g, '').trim() : '';
-              if (title) articles.push({ title, body: desc });
-            }
-            if (articles.length > 0) break;
-          }
-        } catch (err) {
-          // try next feed
-        }
+    await this.council.refreshNews()
+    const now = Date.now()
+    const feed = this.council.feed
+    const fresh = feed && now >= feed.at && now-feed.at <= 5*M
+    const articles = fresh ? feed.items : []
+    const event = articles.find(a=>a.keyword && a.time+45*M > now)
+    const previous = this.macroNewsFilter
+    if (event && (!previous.expiresAt || previous.expiresAt < event.time+45*M)) {
+      this.macroNewsFilter = {
+        isBlocked:true, reason:'Tạm dừng 45 phút từ khi đăng tin vĩ mô',
+        detectedKeyword:event.keyword, headline:event.title, detectedAt:event.time, expiresAt:event.time+45*M
       }
-
-      if (articles.length > 0) {
-        let positiveWords = 0;
-        let negativeWords = 0;
-        const posList = ['surge', 'jump', 'gain', 'bull', 'rally', 'high', 'inflow', 'etf', 'record', 'growth', 'tăng', 'bứt phá', 'mua'];
-        const negList = ['plunge', 'drop', 'dump', 'bear', 'fall', 'low', 'outflow', 'sec', 'crash', 'ban', 'giảm', 'thanh lý', 'xả'];
-
-        // Macro Keywords that trigger the FOMC / News Spike Filter
-        const macroKeywords = [
-          'fomc', 'fed rate', 'interest rate', 'rate cut', 'rate hike',
-          'cpi', 'inflation', 'non-farm', 'nonfarm', 'payroll', 'powell',
-          'sec lawsuit', 'emergency meeting', 'crypto ban'
-        ];
-
-        let detectedMacro = null;
-
-        articles.slice(0, 15).forEach(a => {
-          const text = (a.title + ' ' + (a.body || '')).toLowerCase();
-          posList.forEach(w => { if (text.includes(w)) positiveWords++; });
-          negList.forEach(w => { if (text.includes(w)) negativeWords++; });
-
-          if (!detectedMacro) {
-            for (const kw of macroKeywords) {
-              if (text.includes(kw)) {
-                detectedMacro = { keyword: kw, title: a.title };
-                break;
-              }
-            }
-          }
-        });
-
-        const total = positiveWords + negativeWords || 1;
-        const bullPercent = Math.round((positiveWords / total) * 100);
-        const sentiment = bullPercent >= 55 ? 'bullish' : bullPercent <= 45 ? 'bearish' : 'neutral';
-        const sentimentLabel = sentiment === 'bullish' ? 'Tích cực (Bullish)' : sentiment === 'bearish' ? 'Tiêu cực (Bearish)' : 'Trung lập (Neutral)';
-
-        const now = Date.now();
-        if (detectedMacro) {
-          // Block entries for 45 minutes to prevent news spike liquidations
-          this.macroNewsFilter = {
-            isBlocked: true,
-            reason: `Phát hiện tin vĩ mô nhạy cảm (${detectedMacro.keyword.toUpperCase()}): "${detectedMacro.title.slice(0, 65)}..."`,
-            detectedKeyword: detectedMacro.keyword,
-            headline: detectedMacro.title,
-            detectedAt: now,
-            expiresAt: now + 45 * 60 * 1000
-          };
-          console.log(`⚠️ [MACRO NEWS FILTER TRIGGERED] ${this.macroNewsFilter.reason}`);
-        } else if (this.macroNewsFilter.expiresAt && now < this.macroNewsFilter.expiresAt) {
-          const remainingMins = Math.ceil((this.macroNewsFilter.expiresAt - now) / 60000);
-          this.macroNewsFilter.reason = `Đang trong thời gian chờ an toàn sau tin tức (${remainingMins} phút còn lại)`;
-        } else {
-          this.macroNewsFilter = {
-            isBlocked: false,
-            reason: 'Thị trường bình ổn, an toàn giao dịch',
-            detectedKeyword: null,
-            headline: null,
-            detectedAt: null,
-            expiresAt: null
-          };
-        }
-
-        this.newsContext = {
-          sentiment,
-          sentimentLabel,
-          bullPercent,
-          topNewsTitle: articles[0]?.title || 'Thị trường vận động ổn định',
-          articleCount: articles.length,
-          macroFilter: this.macroNewsFilter,
-          updatedAt: now
-        };
+    } else if (!(previous.expiresAt > now)) {
+      this.macroNewsFilter = {
+        isBlocked:false, reason:fresh?'Chưa ghi nhận tin vĩ mô mới':'Đang chờ nguồn tin',
+        detectedKeyword:null, headline:null, detectedAt:null, expiresAt:null
       }
-    } catch (e) {
-      console.warn('⚠️ [NEWS UPDATE ERROR]', e.message);
+    }
+    // Aggregate sentiment is for display only. The council checks each asset separately.
+    const directional = articles.filter(a=>a.tone)
+    const bullPercent = directional.length ?
+      Math.round(100*directional.filter(a=>a.tone>0).length/directional.length) : 50
+    const sentiment = bullPercent>=55?'bullish':bullPercent<=45?'bearish':'neutral'
+    const labels = {bullish:'Tích cực',bearish:'Tiêu cực',neutral:'Trung lập'}
+    this.newsContext = {
+      sentiment, sentimentLabel:fresh?labels[sentiment]:'Chưa có dữ liệu', bullPercent,
+      topNewsTitle:articles[0]?.title || '', articleCount:articles.length,
+      macroFilter:this.macroNewsFilter, updatedAt:feed?.at??0
     }
   }
 
@@ -661,7 +584,7 @@ class BotEngine {
           this.lastMessage = Date.now()
           const klineMsg = msg.data || msg;
           if (klineMsg.e === 'aggTrade') {
-            this.handlePriceTick(klineMsg.s, +klineMsg.p, klineMsg.T, klineMsg.a)
+            this.handlePriceTick(klineMsg.s, +klineMsg.p, klineMsg.T, klineMsg.a, +klineMsg.q, klineMsg.m)
             return
           }
           if (klineMsg.e === 'kline' && klineMsg.k) {
@@ -696,7 +619,7 @@ class BotEngine {
                 coinData.currentSignal = generateBuiltinSignal(
                   coinData.snapshot,
                   coinData.candles,
-                  this.newsContext,
+                  null,
                   learningEngine.state.adaptiveParams,
                   this.btcDominance,
                   sym
@@ -721,6 +644,7 @@ class BotEngine {
 
       this.ws.on('close', () => {
         this.quotes = {}
+        this.council.books.reset()
         console.warn('⚠️ [BINANCE WS] Connection closed. Reconnecting in 5s...');
         if (!this.isReconnecting) {
           this.isReconnecting = true;
@@ -732,12 +656,13 @@ class BotEngine {
     }
   }
 
-  handlePriceTick(sym, price, time, tradeId) {
+  handlePriceTick(sym, price, time, tradeId, qty, maker) {
     const prev = this.lastTicks[sym]
     if (!SUPPORTED_SYMBOLS.includes(sym) || !Number.isFinite(price) || price <= 0 ||
         !Number.isSafeInteger(time) || !Number.isSafeInteger(tradeId) ||
         (prev && (time < prev.time || tradeId <= prev.tradeId))) return
     this.lastTicks[sym] = this.quotes[sym] = {price,time,tradeId}
+    this.council.books.observe(sym,price,qty,maker,time,tradeId)
     this.audit.observe(sym,price,time)
     this.marketData[sym].currentPrice = price
     if (!db.hasPosition(sym)) return
@@ -808,6 +733,7 @@ class BotEngine {
   evaluateAutonomousTradeCycle() {
     const sim = db.getSimulatorState(false);
     this.checkCircuitBreakerConditions()
+    this.council.snapshot()
 
     for (const sym of SUPPORTED_SYMBOLS) {
       const coinData = this.marketData[sym];
@@ -821,7 +747,7 @@ class BotEngine {
       const signal = generateBuiltinSignal(
         coinData.snapshot,
         closed,
-        this.newsContext,
+        null,
         learningEngine.state.adaptiveParams,
         this.btcDominance,
         sym
@@ -831,6 +757,7 @@ class BotEngine {
       // 1. If Position Open for this coin: Active TP at Resistance/Support & Capital Defense
       const activePos = sim.positions.find(p => p.symbol && p.symbol.replace('/', '').toUpperCase() === sym);
       if (activePos) {
+        this.council.holding(sym, activePos)
         const curP = coinData?.currentPrice || activePos.currentPrice || activePos.entryPrice;
         const sR = coinData.snapshot?.supportResistance;
         const res1 = sR?.resistance1;
@@ -885,68 +812,61 @@ class BotEngine {
         continue;
       }
 
-      // 2. Check if new position can be opened
-      // Limit to max 3 concurrent positions total across all coins
-      if (sim.positions.length >= 3) continue;
-
-      if (!sim.isAutoTradeActive || this.blockReason(sym)) continue
-
-      const now = Date.now();
-      // Cooldown of 60 seconds between any entry across system
-      if (now - this.lastTradeTime < 60000) continue;
-
-      // ── Filter 0b: Directional Lock & Coin Quarantine (Anti-Revenge Trading) ──
-      const desiredSide = signal.action === 'BUY' ? 'LONG' : 'SHORT';
-      const dirCheck = learningEngine.isTradeDirectionAllowed(sym, desiredSide);
-      if (!dirCheck.allowed) {
-        // Coin is resting or direction is locked due to recent Stop Loss post-mortem
-        continue;
-      }
-
-      // ── Filter 0c: Portfolio Directional Correlation Cap (Max 2 in same direction) ──
-      const activeLongs = sim.positions.filter(p => p.side === 'LONG').length;
-      const activeShorts = sim.positions.filter(p => p.side === 'SHORT').length;
-      if (signal.action === 'BUY' && activeLongs >= 2) continue;
-      if (signal.action === 'SELL' && activeShorts >= 2) continue;
-
-      // ── Filter 1: High-Impact Macro News / FOMC Filter ──
-      if (this.macroNewsFilter && this.macroNewsFilter.isBlocked) {
-        continue;
-      }
-
-      // ── Filter 2: Multi-Timeframe Confirmation (HTF 4H Trend Filter for ALL Coins) ──
-      if (this.htfTrend && this.htfTrend.bias !== 'NEUTRAL' && this.htfTrend.bias !== 'NONE') {
-        if (signal.action === 'BUY' && this.htfTrend.bias === 'BEARISH') {
-          continue; // Altcoins and BTC bleed during 4H Bearish trend - DO NOT BUY
-        }
-        if (signal.action === 'SELL' && this.htfTrend.bias === 'BULLISH') {
-          continue; // DO NOT SHORT during 4H Bullish trend
-        }
-      }
-
-      // ── Filter 3: Futures Funding Rate & Squeeze Protection ──
-      if (this.metrics[sym]) {
-        if (signal.action === 'BUY' && this.metrics[sym].isLongCrowded) {
-          continue;
-        }
-        if (signal.action === 'SELL' && this.metrics[sym].isShortCrowded) {
-          continue;
-        }
-      }
-
-      const coinProfile = learningEngine.state.coinProfiles?.[sym];
-      const minConf = coinProfile?.minConfidence || learningEngine.state.adaptiveParams?.minConfidence || 65;
-      this.audit.sample(sym,closed.at(-1).time,this.quotes[sym],signal,minConf)
-      const isActionable = (signal.action === 'BUY' || signal.action === 'SELL') && signal.confidence >= minConf;
-
-      if (isActionable) {
-        if (this.requireAI && !permits(this.lab.results[sym],signal.action)) continue
-        this.executeAutonomousEntry(sym, signal);
+      // All decisions pass the existing portfolio rules as well as the council.
+      try {
+        this.considerEntry(sym,signal,sim,closed.at(-1).time)
+      } catch (error) {
+        console.warn('Council entry unavailable',sym,error.message)
       }
     }
   }
 
-  executeAutonomousEntry(sym, signal) {
+  considerEntry(sym,signal,sim,candleTime) {
+    const report=this.council.review(sym,signal,this.requireAI ? this.lab.results[sym] : null)
+    const reason=this.entryGate(sym,signal,sim,candleTime)
+    if (reason || report.final.view==='WAIT' || report.final.view!==report.proposal.side) {
+      this.council.record(report,reason || 'Đứng ngoài')
+      return
+    }
+    const now=Date.now()
+    const price=this.quotes[sym]?.price
+    const sign=report.final.view==='LONG'?1:-1
+    if (report.chart.bar+Q!==endOf(now,Q) || !(sign*(price-report.chart.level)>0) ||
+        Math.abs(price-report.chart.close)>Math.abs(report.chart.close-signal.stopLoss)*0.5) {
+      this.council.record(report,'Giá đã rời điểm kích hoạt hoặc nến đã hết hạn')
+      return
+    }
+    if (this.council.used(report.id)) {
+      this.council.record(report,'Đã dùng quyết định của nến này')
+      return
+    }
+    if (!this.executeAutonomousEntry(sym,signal,report))
+      this.council.record(report,'Không đủ ký quỹ hoặc SL/TP không hợp lệ')
+  }
+
+  entryGate(sym,signal,sim,candleTime) {
+    if (sim.positions.length>=3) return 'Đã có 3 vị thế'
+    if (!sim.isAutoTradeActive) return 'Đang dừng mở lệnh'
+    const blocked=this.blockReason(sym)
+    if (blocked) return 'Khóa tài khoản hoặc dữ liệu · '+blocked
+    if (Date.now()-this.lastTradeTime<60000) return 'Đợi 60 giây giữa hai lệnh'
+    if (!['BUY','SELL'].includes(signal.action)) return 'Chưa có tín hiệu 1H'
+    const long=signal.action==='BUY'
+    const side=long?'LONG':'SHORT'
+    if (!learningEngine.isTradeDirectionAllowed(sym,side).allowed) return 'Đang khóa chiều giao dịch này'
+    if (sim.positions.filter(p=>p.side===side).length>=2) return 'Đã có hai lệnh cùng chiều'
+    if (this.macroNewsFilter?.isBlocked) return 'Tạm dừng do tin vĩ mô'
+    if (this.htfTrend?.bias===(long?'BEARISH':'BULLISH')) return 'Ngược xu hướng BTC 4H'
+    if (long?this.metrics[sym]?.isLongCrowded:this.metrics[sym]?.isShortCrowded) return 'Funding bất lợi'
+    const params=learningEngine.state
+    const minConf=params.coinProfiles?.[sym]?.minConfidence || params.adaptiveParams?.minConfidence || 65
+    this.audit.sample(sym,candleTime,this.quotes[sym],signal,minConf)
+    if (!(signal.confidence>=minConf)) return 'Chưa đạt ngưỡng '+minConf+' điểm'
+    if (this.requireAI && !permits(this.lab.results[sym],signal.action)) return 'AI Lab chưa xác nhận'
+    return null
+  }
+
+  executeAutonomousEntry(sym, signal, report) {
     const sim = db.getSimulatorState(false);
     // Do not open duplicate position for the same coin
     if (sim.positions.some(p => p.symbol && p.symbol.replace('/', '').toUpperCase() === sym)) return;
@@ -1017,17 +937,22 @@ class BotEngine {
       return
     }
     const m = this.metrics[sym]
+    if (report) newPosition.paper.councilId = report.id
     newPosition.paper.schedule = {symbol:sym,time:m.nextFundingTime,mark:m.mark,rate:m.fundingRate}
     newPosition.entryPrice = newPosition.paper.entryPrice
     newPosition.btcAmount = newPosition.coinAmount = newPosition.paper.qty
     sim.positions.push(newPosition);
+    sqliteDb.transaction(()=>{
+      db.saveSimulatorState(sim)
+      if (report) this.council.record(report,'Đã mở lệnh tiền giả',newPosition)
+    })()
     this.lastTradeTime = Date.now();
-    db.saveSimulatorState(sim);
 
     console.log(`⚡ [AUTO TRADE OPENED] ${pairName} ${newPosition.side} ${newPosition.leverage}x at $${curP} | Margin: $${margin} USDT | SL: $${signal.stopLoss} | TP: $${signal.takeProfit1}`);
 
     this.broadcast('TRADE_OPENED', {...newPosition,balanceAfter:sim.balance});
     telegramService.notifyTradeOpened(newPosition, signal.signalType);
+    return newPosition
   }
 
   closePositionManually(positionId, reason = 'Đóng tay') {

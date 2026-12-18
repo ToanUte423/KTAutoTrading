@@ -1,10 +1,11 @@
+import CouncilPanel from './CouncilPanel'
 import ResearchPanel from './ResearchPanel'
 import { useEffect, useState } from 'react'
 import { serverSync } from '../services/serverSync'
 import './PaperMonitor.css'
 
 const labels = {DATA:'Chờ dữ liệu', DAILY_LOSS:'Giới hạn lỗ', COOLDOWN:'Tạm nghỉ'}
-export default function PaperMonitor({online, active, toggle, history}) {
+export default function PaperMonitor({symbol, online, active, toggle, history}) {
   const [health,setHealth] = useState(null)
   useEffect(() => {
     let live = true
@@ -39,6 +40,7 @@ export default function PaperMonitor({online, active, toggle, history}) {
         <p>PnL đã chốt hôm nay (UTC) <b>{health.risk.dayPnl.toFixed(2)} USDT</b> · Ngưỡng dừng −{health.risk.lossLimit.toFixed(2)} · Chuỗi thua {health.risk.losses}</p>
         <small>Tuổi giá và Funding từng cặp · Phí {health.costs.feeBps} bps · Trượt giá {health.costs.slipBps} bps mỗi chiều</small>
       </>}
+    {online && <CouncilPanel desk={health?.council} symbol={symbol}/>}
     {online && !!health?.audit?.length && <details>
       <summary>Đánh giá ngưỡng AI · 30 ngày</summary>
       {health.audit.map(row=><p key={row.passed}>{row.passed?'Đạt ngưỡng':'Dưới ngưỡng'} · {row.n} mẫu · {row.meanPct==null?'Đang chờ':row.meanPct.toFixed(3)+'%'} · Lỡ {row.missed} mẫu</p>)}

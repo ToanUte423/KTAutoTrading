@@ -39,7 +39,7 @@ export default function AutoTradeSimulator({
   return (
     <div className="autotrade-wrapper">
 
-      <PaperMonitor online={online} active={isAutoTradeActive} toggle={onToggleAutoTrade} history={history} />
+      <PaperMonitor symbol={selectedSymbol.replace('/', '').toUpperCase()} online={online} active={isAutoTradeActive} toggle={onToggleAutoTrade} history={history} />
       {/* Account Performance Overview Cards */}
       <div className="autotrade-account-cards">
         {/* Equity Card */}

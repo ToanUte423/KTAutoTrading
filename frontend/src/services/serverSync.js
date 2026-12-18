@@ -109,6 +109,13 @@ export class ServerSyncService {
     return null;
   }
 
+  async councilLog(symbol) {
+    const url = getHttpUrl()+'/api/paper/council/'+encodeURIComponent(symbol)
+    const r = await fetch(url,{signal:AbortSignal.timeout(4000),cache:'no-store'})
+    if (!r.ok) throw new Error('Council history unavailable')
+    return r.json()
+  }
+
   async paperHealth() {
     const r = await fetch(`${getHttpUrl()}/api/paper/health`, {signal:AbortSignal.timeout(4000),cache:'no-store'})
     if (!r.ok) throw new Error('Paper health unavailable')

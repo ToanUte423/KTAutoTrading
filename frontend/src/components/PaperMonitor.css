@@ -11,3 +11,24 @@
 .kt-lab {border-top:1px solid #284453;margin-top:14px;padding-top:14px}
 .kt-lab details {margin:8px 0;background:#0b1520;padding:10px;border-radius:8px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 .kt-lab summary {cursor:pointer;color:#cde7fa}
+
+/* Scroll the complete simulator so expanding a meeting never hides position controls. */
+.autotrade-wrapper:has(.paper-monitor) {overflow-y:auto;min-height:0}
+.autotrade-wrapper:has(.paper-monitor) > * {flex-shrink:0}
+.autotrade-wrapper:has(.paper-monitor) > .autotrade-scroll-area {flex:1 0 auto;overflow:visible}
+.kt-council {border-top:1px solid #284453;margin-top:14px;padding-top:14px;overflow-wrap:anywhere}
+.kt-council small {display:block}
+.kt-council summary {cursor:pointer;padding:7px 0;color:#cde7fa}
+.kt-council details {border-bottom:1px solid #243949}
+.kt-council details details {padding-left:8px}
+.kt-stance {font-size:12px;line-height:1.5;border-radius:5px;padding:2px 8px;color:#f8c77b;background:#392f24;letter-spacing:0}
+.kt-stance[data-view=LONG] {color:#76e5be;background:#123d38}
+.kt-stance[data-view=SHORT] {color:#ffa2b0;background:#462532}
+.kt-stance[data-view=SKIP] {color:#b7cadd;background:#233545}
+.kt-members {display:grid;gap:5px}
+.kt-member,.kt-watch {padding:10px;background:#0b1520;border-radius:8px;font-variant-numeric:tabular-nums}
+.kt-member header {display:flex;justify-content:space-between;align-items:center;gap:6px;color:#e4ecf5;margin-bottom:4px}
+.kt-member:last-child {border-left:3px solid #63e5cf}
+.kt-opinion {margin-top:5px;padding-left:8px;border-left:2px solid #6087aa;color:#a7d6ff}
+.kt-watch {margin:6px 0}
+.kt-council details[open] {padding-bottom:8px}

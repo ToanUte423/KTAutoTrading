@@ -7,6 +7,7 @@
     "dev": "npm --prefix frontend run dev",
     "build": "npm --prefix frontend run build",
     "test": "node --test tests/*.test.mjs",
+    "council:check": "node backend/server/council/check.mjs",
     "bench": "node tests/bench.mjs",
     "lint": "oxlint",
     "preview": "vite preview",

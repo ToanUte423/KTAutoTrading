@@ -17,6 +17,48 @@ Mở http://localhost:5001 trên Pi hoặc dùng địa chỉ LAN của Pi với
 
 Trong Auto Trade, kiểm tra tuổi giá từng cặp và Funding trước khi đọc kết quả. Khi Pi mất kết nối, trình duyệt không tự mở hay đóng lệnh. Nút dừng mở lệnh mới vẫn cho phép engine quản lý vị thế đang có. Kiểm tra JSON tại `GET /api/paper/health`.
 
+## Hội đồng 5 vai trò trên Pi 5
+
+Trong **Auto Trade → Hội đồng 5 vai trò**, chọn BTC, ETH, SOL hoặc SUI. Mở phần đánh giá để xem căn cứ, phản biện, đề xuất, quyết định cuối và trạng thái tài khoản. Một nhận định LONG/SHORT vẫn có thể bị khóa bởi giới hạn rủi ro. Xem giá khớp, đòn bẩy, SL và các phần chốt lời trong nhật ký khi có lệnh. Thẻ tín hiệu trên biểu đồ chỉ là thông tin tham khảo riêng.
+
+| Vai trò | Căn cứ |
+|---|---|
+| 1. Biểu đồ | Dùng râu nến 15m vừa đóng để tìm vùng đáy hoặc đỉnh. Đếm lần bật lại ở cả 1H và 4H trong khoảng 30 ngày trước nến đó. Hiển thị tối đa 3 lần gần nhất mỗi khung. |
+| 2. Tin tức | Đọc tiêu đề RSS Cointelegraph, Decrypt và CryptoSlate mỗi 90 giây. Lọc tin trong 6 giờ theo mã và từ khóa tiếng Anh. Bỏ qua nếu không có tin định hướng. Tin trái chiều hoặc nguồn mất quá 5 phút khiến bot chờ. Bộ lọc vĩ mô riêng tạm dừng 45 phút từ lúc bài đăng. |
+| 3. Altcoin | Quét 17 mã trên nến 15m, đối chiếu biến động 1H, khối lượng và tin theo mã. Khi có AI, agent tin tức trao đổi với agent altcoin về ứng viên nổi bật. Mã ngoài danh sách 4 cặp chỉ dùng để quan sát. |
+| 4. Giao dịch lớn | Tổng hợp mua/bán chủ động theo aggTrade trong tối đa 5 phút, theo nhóm 10 giây. Ngưỡng BTC 250.000, ETH 100.000, SOL 50.000 và SUI 25.000 USDT mỗi cụm. Đây là chỉ báo gián tiếp, không nhận diện được chủ ví, dòng tiền on-chain hay ý định của một người. |
+| 5. Trưởng nhóm | Xem bằng chứng và phản biện rồi trả LONG, SHORT hoặc WAIT. Cần cùng hướng với đề xuất 1H, biểu đồ đa khung và ít nhất một nguồn độc lập từ tin hoặc giao dịch lớn. Không tính hai lần cùng tin từ hai vai trò. |
+
+Nến 4H được ghép từ 4 nến 1H đã đóng theo UTC. Vùng giá rộng ±0,18 ATR 4H. Râu cũ chiếm ít nhất 30% biên nến, phản ứng sau 2 nến đạt 0,5 ATR và các lần được tính cách nhau ít nhất 3 nến. Nến 15m cần râu ít nhất 25% và thân xác nhận hướng. Agent altcoin tìm nến tăng có khối lượng ít nhất 1,5 lần trung bình 24 nến trước và có phá đỉnh 20 nến hoặc tin tích cực. Agent giao dịch lớn cần ít nhất 60 giây quan sát, 3 cụm đạt ngưỡng và chênh lệch mua/bán đạt 25% tổng giá trị để nghiêng về một phía.
+
+### Bật mô hình cục bộ
+
+Cài [Ollama cho Linux ARM64](https://docs.ollama.com/linux) và kiểm tra dịch vụ trên chính Pi. Bốn vai trò đầu dùng chung một mô hình với ngữ cảnh riêng. Trưởng nhóm dùng mô hình lớn hơn. Không cần khóa dịch vụ AI. Chạy từ thư mục dự án đã cập nhật và cài phụ thuộc.
+
+```bash
+ollama pull qwen2.5:3b
+ollama pull qwen2.5:7b
+npm run council:check
+```
+
+Lệnh kiểm tra dùng dữ liệu giả mâu thuẫn, in từng nhận xét và thời gian. Không tải tài khoản hay mở lệnh. Khi kiểm tra thành công, chạy một trong hai cách sau.
+
+- Nếu dùng PM2 và đã có tiến trình, chạy `KT_COUNCIL=ollama KT_WORKERS=1 npx pm2 restart kt1-bot --update-env`.
+- Nếu chưa có tiến trình, chạy `KT_COUNCIL=ollama KT_WORKERS=1 npm run server`. Có thể thay `npm run server` bằng `npm run bot:start` để khởi tạo PM2.
+
+| Biến | Mặc định | Ý nghĩa |
+|---|---|---|
+| KT_COUNCIL | auto | `rules` chỉ chạy quy tắc. `auto` dùng quy tắc đến khi tìm thấy cả hai mô hình, sau đó yêu cầu AI tới khi tiến trình dừng. `ollama` luôn yêu cầu AI và khóa mở lệnh khi thiếu mô hình hoặc phiên lỗi. |
+| KT_ANALYST_MODEL | qwen2.5:3b | Tên mô hình cục bộ cho chuyên viên |
+| KT_CHAIR_MODEL | qwen2.5:7b | Tên mô hình cục bộ cho trưởng nhóm |
+
+Backend kiểm tra Ollama tại 127.0.0.1:11434 khi khởi động và mỗi 5 phút. Mỗi lần chỉ chạy một phiên, 2 luồng suy luận, ngữ cảnh 4096 token. Có thể thử với một worker AI Lab trước rồi đo nhiệt độ, RAM và độ trễ trên Pi. Hàng đợi chạy bất đồng bộ. Lệnh đang mở vẫn do engine tiền giả quản lý khi AI chậm hoặc ngắt kết nối.
+
+- Quy tắc sàng lọc trước để giảm tải. Khi đủ dữ liệu, bot có thể chạy một phiên quan sát BTC và một phiên tìm altcoin mỗi nến 15m. Phiên quan sát BTC không thể thay đổi WAIT. Khi có ứng viên qua sàng lọc, các chuyên viên nhận dữ liệu theo vai trò. Nếu có nhận xét ngược chiều, agent biểu đồ phản hồi trước khi trưởng nhóm quyết định. Mô hình chỉ được xác nhận hoặc bác đề xuất. Không sửa đòn bẩy, giá, khối lượng hay giới hạn rủi ro.
+- Một phiên tối đa 6 phút. Kết quả dùng lại dưới 3 phút kể từ phản hồi, trong vòng 6 phút từ khi bắt đầu và trong cùng nến. Mỗi chu kỳ 15 giây kiểm tra lại nguồn, hướng, tin, giá và giới hạn tài khoản. Bỏ qua nếu giá xuyên mức râu hoặc lệch quá nửa khoảng cách từ giá đóng 15m tới SL. Mỗi mã tối đa một lần mở trên một nến 15m.
+- `GET /api/paper/health` có trường `council`. `GET /api/paper/council/BTCUSDT` trả tối đa 20 bản ghi gần nhất. SQLite giữ bản đánh giá khi quyết định thay đổi theo từng nến, lưu riêng phiên đã mở lệnh trong cùng giao dịch SQLite với vị thế. Dọn bản ghi sau 30 ngày. Đặt lại tài khoản không xóa nhật ký hội đồng.
+- Lọc tiêu đề có thể bỏ sót, sai ngữ cảnh hoặc nhầm mã. Các vai trò dùng chung mô hình có thể mắc cùng lỗi. Chưa có kiểm định lợi nhuận của toàn hội đồng. Backtest chỉ dùng nến không tái tạo được tin tức, các cụm khớp và độ trễ AI tại thời điểm cũ.
+
 ## Tham số thử nghiệm
 
 | Biến môi trường | Mặc định | Tác dụng |
